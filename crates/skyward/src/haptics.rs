@@ -5,7 +5,7 @@ use skyward_config::Strength;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -59,6 +59,11 @@ impl Haptics {
     pub fn open(cfg: &skyward_config::Haptics) -> Result<Haptics> {
         let (path, dev) = motor()?;
         let hz = resonance(&cfg.resonance)?;
+        // The AW8697 (and kin) keep their own gain and voltage ceiling;
+        // left at the kernel's quiet defaults, even a full-magnitude
+        // effect plays softly. Lift them beside the resonance file when
+        // the driver exposes them.
+        lift_driver(&cfg.resonance);
         let click = match cfg.click {
             Some(id) => {
                 eprintln!("haptics {}: clicks with waveform {id}, ticks made for a motor swinging at {hz} Hz", path.display());
@@ -158,6 +163,23 @@ fn resonance(file: &str) -> Result<f32> {
     let tenths: u32 = text.split_whitespace().next().and_then(|n| n.parse().ok()).with_context(|| format!("{file} holds {text:?}"))?;
     ensure!(tenths > 0, "{file} says the motor swings at 0 Hz");
     Ok(tenths as f32 / 10.0)
+}
+
+/// Raise the driver's gain and voltage ceiling where it keeps them beside
+/// `resonance`, so a full-strength click is as strong as the motor can
+/// be driven. Missing files are left alone; a write that the driver
+/// refuses is ignored — the click still plays, only quieter.
+fn lift_driver(resonance: &str) {
+    let Some(dir) = Path::new(resonance).parent() else { return };
+    for (name, value) in [("gain", "0x80"), ("vmax", "0x31")] {
+        let path = dir.join(name);
+        if !path.exists() {
+            continue;
+        }
+        if let Err(e) = fs::write(&path, value) {
+            eprintln!("haptics {}: lift {name} to {value}: {e}", path.display());
+        }
+    }
 }
 
 /// A click as the driver loaded it: the slot the kernel keeps it in, and

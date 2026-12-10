@@ -138,10 +138,11 @@ impl Backlight {
 /// their factory tests drive the panel to, on the backlight's own scale:
 /// the 13 Ultra's panels give that level as well, and it comes to the same
 /// half of their range as the normal maximum they give.
-const NORMAL_MAX: [(&str, &str); 3] = [
+const NORMAL_MAX: [(&str, &str); 4] = [
     ("mi,normal-max-brightness-clone", "mi,max-brightness-clone"),
     ("mi,max-brightness-normal", "qcom,mdss-dsi-bl-max-level"),
     ("mi,mdss-dsi-fac-bl-max-level", "qcom,mdss-dsi-bl-max-level"),
+    ("qcom,mdss-dsi-bl-max-level", "qcom,mdss-dsi-bl-max-level"),
 ];
 
 /// The raw backlight level, out of `max`, at the panel's normal maximum.
@@ -180,6 +181,25 @@ fn normal_max(max: u32) -> Result<u32> {
 
 /// Leave recovery for the chosen target.
 fn power(target: Target) -> Result<()> {
+    if target == Target::System {
+        // On a phone without a recovery partition the system is in the
+        // other slot's boot; a plain reboot would come back here.
+        skyward_vab::boot::start_system().context("switch to the system's slot")?;
+    }
+    if target == Target::Recovery {
+        // Recovery lives in this slot's boot. The slot page may have
+        // pointed the bootloader at the other slot for a system start;
+        // coming back here has to find Skyward again, so the slot this
+        // recovery runs from is made the one that starts.
+        if let Some(current) = skyward_vab::current_slot()? {
+            let (binder, hardware) = (skyward_binder::driver::Binder::open()?, skyward_binder::driver::Binder::hardware()?);
+            let control = skyward_vab::boot::BootControl::open(&binder, &hardware)?;
+            if control.active().ok() != Some(current) {
+                control.set_active(current).context("keep the recovery slot starting")?;
+                skyward_sys::kmsg(&format!("reboot to recovery: slot {} starts again", current.suffix()))?;
+            }
+        }
+    }
     skyward_sys::power(match target {
         Target::System => Power::System,
         Target::Recovery => Power::Recovery,
@@ -359,9 +379,10 @@ fn in_place(place: Place, path: &str) -> PathBuf {
 /// Save the logs chosen into a folder of their own in `into`, named by when
 /// they were saved in the zone the settings chose: the recovery's own, with
 /// what update_engine wrote while it last installed an update and what the
-/// last install script wrote, and the kernel's. Each file is owned as a
-/// copy into the folder would be. Gives the folder.
-fn export_logs(recovery: bool, kernel: bool, into: &Path, zone: &TimeZone) -> Result<PathBuf> {
+/// last install script wrote, the kernel's, and what the phone's own
+/// programs logged for logcat. Each file is owned as a copy into the folder
+/// would be. Gives the folder.
+fn export_logs(recovery: bool, kernel: bool, logcat: bool, into: &Path, zone: &TimeZone) -> Result<PathBuf> {
     let there = into.ancestors().find(|p| p.exists()).context("the root is always there")?;
     let ownership = ownership(there)?;
     let folder = into.join(skyward_ui::fmt::stamp(unix_now()?, zone));
@@ -385,7 +406,28 @@ fn export_logs(recovery: bool, kernel: bool, into: &Path, zone: &TimeZone) -> Re
     if kernel {
         save("kernel.log", skyward_sys::kernel_log()?.as_bytes())?;
     }
+    if logcat {
+        save("logcat.log", &logcat_dump().context("read what the phone's programs logged")?)?;
+    }
     Ok(folder)
+}
+
+/// What the phone's own programs logged, as logcat writes it: the recovery
+/// starts logd if it is not up yet, then asks logcat to dump every buffer.
+pub(crate) fn logcat_dump() -> Result<Vec<u8>> {
+    let _ = skyward_sys::set_prop("ctl.start", "logd");
+    let socket = Path::new("/dev/socket/logdr");
+    for _ in 0..50 {
+        if socket.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = std::process::Command::new("logcat").args(["-d", "-b", "all", "-v", "threadtime"]).output().context("run logcat")?;
+    if !out.status.success() && out.stdout.is_empty() {
+        anyhow::bail!("logcat failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout)
 }
 
 /// Save `frame`, what the panel shows, as a picture named for when it was
@@ -1042,16 +1084,66 @@ fn wlan_worker(w: &Option<wlan::Worker>) -> Result<&wlan::Worker> {
     w.as_ref().context("the phone's WLAN is not brought up")
 }
 
+/// Magisk's build and modules under /data/adb, as the Magisk page shows
+/// them; a phone without Magisk says so rather than failing the page.
+fn read_magisk() -> Result<(String, i64, Vec<skyward_ui::app::MagiskModule>), String> {
+    let installed = crate::magisk::installed().map_err(|e| format!("{e:#}"))?;
+    let modules = crate::magisk::modules()
+        .map_err(|e| format!("{e:#}"))?
+        .into_iter()
+        .map(|m| skyward_ui::app::MagiskModule {
+            id: m.id,
+            name: m.name,
+            version: m.version,
+            description: m.description,
+            enabled: m.enabled,
+        })
+        .collect();
+    Ok((installed.version, installed.version_code, modules))
+}
+
 /// The installed system, as the update server is told of it.
 fn installed(cfg: &DeviceConfig, info: &skyward_info::DeviceInfo) -> Result<Installed> {
-    let slot = info.slot.context("only an A/B phone is updated")?;
+    // The recovery runs from its own slot; the system whose build the
+    // server is told of is the other one's, whose partitions are the
+    // ones mounted under /mnt/system and /vendor.
+    let slot = system_slot()?;
     let props = skyward_info::installed_props(slot)?;
     let prop = |name: &str| props.get(name).cloned().with_context(|| format!("the installed system says no {name}"));
+    // This phone's build carries no ro.product.mod_device; the update
+    // server is told the name the vendor partition gives the phone, which
+    // for MIX 4 is odin, the same as the configuration's codename.
+    let device = props
+        .get("ro.product.mod_device")
+        .or_else(|| props.get("ro.product.vendor.device"))
+        .or_else(|| props.get("ro.product.device"))
+        .or_else(|| props.get("ro.product.board"))
+        .cloned()
+        .unwrap_or_else(|| cfg.device.codename.clone());
+    // Likewise the version: this build keeps it in the standard incremental
+    // property rather than Xiaomi's own name for it.
+    let version = props
+        .get(&cfg.device.os_version_prop)
+        .or_else(|| props.get("ro.build.version.incremental"))
+        .or_else(|| props.get("ro.vendor.build.version.incremental"))
+        .cloned()
+        .with_context(|| format!("the installed system says no {}", cfg.device.os_version_prop))?;
     Ok(Installed {
-        device: prop("ro.product.mod_device")?,
-        version: prop(&cfg.device.os_version_prop)?,
+        device,
+        version,
         android: prop("ro.build.version.release")?,
         unlocked: skyward_block::boot_param("androidboot.flash.locked")?.as_deref() == Some("0"),
+    })
+}
+
+/// The slot the installed system runs from: the recovery's own slot is
+/// where this recovery lives, and the system is in the other.
+fn system_slot() -> Result<skyward_vab::Slot> {
+    let booted = skyward_vab::current_slot()?.context("only an A/B phone has an installed system in a slot")?;
+    Ok(match skyward_block::system_slot_suffix()?.as_deref() {
+        Some("_a") => skyward_vab::Slot::A,
+        Some("_b") => skyward_vab::Slot::B,
+        _ => booted.other(),
     })
 }
 
@@ -1158,6 +1250,9 @@ struct Pages<'a> {
     /// before them are out of date.
     readings: Readings,
     read_at: Instant,
+    /// When the phone's details were last read again because the system's
+    /// version was still missing at the first read.
+    version_retry: Option<u64>,
     /// When the battery was asked for at once, after a uevent; the phone
     /// stays awake until it is read.
     asked: Option<Instant>,
@@ -1257,7 +1352,15 @@ impl<'a> Pages<'a> {
         let mut unread = Untaken::default();
         let battery = skyward_info::battery_now();
         untaken(&mut unread.battery, "the battery", battery.as_ref().err())?;
-        let info = skyward_info::collect_with(cfg, battery.unwrap_or_default())?;
+        let mut info = skyward_info::collect_with(cfg, battery.unwrap_or_default())?;
+        // The first read can land before every partition the phone's
+        // details come from is mounted; read them again once the pages are
+        // up, so the home page shows the system's version.
+        if info.os_version.is_none() {
+            if let Err(e) = read_details(cfg, &mut info, &mut unread.details) {
+                let _ = skyward_sys::kmsg(&format!("the phone's details could not be read again: {e:#}"));
+            }
+        }
         let fonts = Fonts::load(font, 0, mono)?;
         let mut surface = KmsSurface::open("/dev/dri/card0")?;
         let (w, h) = surface.size();
@@ -1305,6 +1408,9 @@ impl<'a> Pages<'a> {
         let locale = request.locale.as_deref().or(info.locale.as_deref());
         let named = locale.map(Lang::for_locale).transpose()?;
         app.take_settings(kept.settings(), named);
+        // Passwords given for networks before are back, so that joining one
+        // again does not ask for its password again.
+        app.state.saved = wlan::saved_passwords();
         let keeper = Keeper::new(&kept);
         skyward_sys::kmsg(&format!(
             "the pages speak {:?}, {}, and the locale named is {}",
@@ -1415,6 +1521,7 @@ impl<'a> Pages<'a> {
             arriving: Some(Incoming::Arrived),
             readings,
             read_at,
+            version_retry: None,
             asked: None,
             blanked: false,
             rested_at: None,
@@ -1711,6 +1818,29 @@ impl<'a> Pages<'a> {
                 }
             }
         }
+        // The first reads can land before every partition the details come
+        // from is mounted; while the version is still missing, read them
+        // again on a slow cadence so the home page shows it.
+        if self.info.os_version.is_none() {
+            let due = self.version_retry.map_or(true, |at| now >= at + 5_000);
+            if due {
+                self.version_retry = Some(now);
+                match read_details(self.cfg, &mut self.info, &mut self.unread.details) {
+                    Ok(()) => {
+                        let _ = skyward_sys::kmsg(&format!(
+                            "version retry: os_version={:?}",
+                            self.info.os_version
+                        ));
+                        if self.info.os_version.is_some() {
+                            self.app.refresh();
+                        }
+                    }
+                    Err(e) => {
+                        let _ = skyward_sys::kmsg(&format!("version retry failed: {e:#}"));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1723,10 +1853,8 @@ impl<'a> Pages<'a> {
         if panel.is_some() {
             // A display turned off comes on again with a frame drawn for it.
             if self.app.take_dirty() || !self.surface.is_on() {
-                let t0 = Instant::now();
                 self.app.compose(&mut self.screen, &self.fonts, &self.info, &self.shown_clock, now);
                 self.surface.present(&self.screen)?;
-                eprintln!("frame {:?} in {} ms", self.app.screen(), t0.elapsed().as_millis());
                 if let Some(path) = self.dump {
                     fs::write(path, &self.screen.data).with_context(|| format!("write {}", path.display()))?;
                 }
@@ -1907,7 +2035,6 @@ impl Pages<'_> {
             if matches!(ev, Told::Done(Outcome::SystemInstalled { .. }) | Told::Finished(Outcome::SystemInstalled { .. })) {
                 self.systems_worker.as_mut().context("a second system went in on a phone that cannot hold one")?.send(systems::Task::Read);
             }
-            eprintln!("install {ev:?}");
             match &ev {
                 // Rescue's own erasing tells rescue how it went once it
                 // ends; file transfer that will not let internal
@@ -2148,7 +2275,6 @@ impl Pages<'_> {
         for ev in m.events() {
             match ev {
                 merge::Event::Looked(look) => {
-                    eprintln!("merge {look:?}");
                     self.app.set_update(match look {
                         Merge::Going(done) => Standing::Merging(done),
                         Merge::Done | Merge::NeedsReboot => Standing::Merged,
@@ -2497,7 +2623,6 @@ impl Pages<'_> {
             // after it.
             let mut queue = VecDeque::from(effects);
             while let Some(fx) = queue.pop_front() {
-                eprintln!("effect {fx:?}");
                 queue.extend(self.effect(fx, now)?);
             }
         }
@@ -2534,9 +2659,7 @@ impl Pages<'_> {
             // The panel shows the last frame drawn, which is what is
             // saved; one that cannot be is the page's to report.
             Effect::Screenshot { storage } => {
-                let t0 = Instant::now();
                 let saved = save_screenshot(&self.screen, storage, self.app.state.zone()).map_err(|e| format!("{e:#}"));
-                eprintln!("screenshot {saved:?} in {} ms", t0.elapsed().as_millis());
                 self.app.screenshot_saved(saved, now);
             }
             Effect::Sideload => {
@@ -2638,6 +2761,11 @@ impl Pages<'_> {
                 wlan_worker(&self.wlan)?.send(wlan::Command::Scan);
             }
             Effect::JoinWlan { ssid, name, security, password } => {
+                // A password given for a network is kept, so that joining
+                // it again does not ask for it again.
+                if !password.0.is_empty() {
+                    let _ = wlan::remember_password(&ssid, &password.0);
+                }
                 wlan_worker(&self.wlan)?.send(wlan::Command::Join { ssid, name, security, password: password.0 })
             }
             Effect::LeaveWlan => wlan_worker(&self.wlan)?.send(wlan::Command::Leave),
@@ -2649,6 +2777,47 @@ impl Pages<'_> {
                 let probe = cfg.wlan.as_ref().context("the phone's WLAN is not brought up")?.probe.clone();
                 let task = updates::Task::CheckSkyward { probe, codename: cfg.device.codename.clone() };
                 self.skyward_checker = Some(updates::Worker::start(task, self.servers.clone())?);
+            }
+            Effect::ReadMagisk => self.app.magisk_read(read_magisk()),
+            Effect::CheckMagisk => {
+                let running = crate::magisk::installed().map(|i| i.version_code).unwrap_or(0);
+                // The same DNS the WLAN lease gave, not an empty list:
+                // an empty list answers "no DNS server" even online.
+                let agent = skyward_net::http::agent(self.servers.clone());
+                let answer = skyward_net::magisk::ask(&agent, running).map(|n| skyward_ui::app::MagiskNewest {
+                    version: n.version,
+                    version_code: n.version_code,
+                    url: n.url,
+                    newer: n.newer,
+                });
+                self.app.magisk_checked(answer.map_err(|e| format!("{e:#}")));
+            }
+            Effect::MagiskEnabled { id, enabled } => match crate::magisk::set_enabled(&id, enabled) {
+                Ok(()) => self.app.magisk_read(read_magisk()),
+                Err(e) => self.app.magisk_failed(format!("{e:#}"), now),
+            },
+            Effect::MagiskRemove(id) => match crate::magisk::mark_remove(&id) {
+                Ok(()) => self.app.magisk_read(read_magisk()),
+                Err(e) => self.app.magisk_failed(format!("{e:#}"), now),
+            },
+            Effect::InstallMagisk(channel) => {
+                // Patching the system slot's boot takes a few seconds;
+                // the page says so through the toast when it is done.
+                let which = match channel {
+                    skyward_ui::MagiskChannel::Alpha => crate::magisk::Channel::Alpha,
+                    skyward_ui::MagiskChannel::Stable => crate::magisk::Channel::Stable,
+                };
+                match crate::magisk::install_one_click(which) {
+                    Ok(note) => {
+                        skyward_sys::kmsg(&format!("magisk install: {note}"))?;
+                        self.app.magisk_installed(Ok(note), now);
+                        self.app.magisk_read(read_magisk());
+                    }
+                    Err(e) => {
+                        skyward_sys::kmsg(&format!("magisk install failed: {e:#}"))?;
+                        self.app.magisk_installed(Err(format!("{e:#}")), now);
+                    }
+                }
             }
             // The zip goes into the recovery's own folder, which is
             // in memory, before its image goes into the recovery
@@ -2664,12 +2833,12 @@ impl Pages<'_> {
             Effect::StopSkywardUpdate => self.skyward_updater.as_ref().context("Skyward is not being updated")?.stop(),
             // Logs that cannot be saved are the page's to report;
             // the recovery carries on.
-            Effect::ExportLogs { recovery, kernel, storage } => {
+            Effect::ExportLogs { recovery, kernel, logcat, storage } => {
                 let into = match storage {
                     true => Path::new(skyward_crypto::data::SDCARD).join(STORAGE_LOGS),
                     false => PathBuf::from(TMP_LOGS),
                 };
-                match export_logs(recovery, kernel, &into, self.app.state.zone()) {
+                match export_logs(recovery, kernel, logcat, &into, self.app.state.zone()) {
                     Ok(folder) => self.app.report(&skyward_ui::fmt::exported(self.app.state.lang, &folder.display().to_string()), now),
                     Err(e) => self.app.report(&skyward_ui::fmt::export_failed(self.app.state.lang, &format!("{e:#}")), now),
                 }

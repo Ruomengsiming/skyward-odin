@@ -38,6 +38,56 @@ const HOME: &str = "/skyward/run/supplicant";
 /// make its socket.
 const WIFI: u32 = 1010;
 
+/// Where the passwords the user has given for networks are kept, one per
+/// line as the network's name in hex, a tab and then the password, on the
+/// phone's persist partition so that they outlive the recovery's own
+/// memory.
+const SAVED: &str = "/skyward/persist/skyward-wifi";
+
+/// The persist partition, mounted where it can be written.
+fn persist() -> Result<PathBuf> {
+    let at = Path::new("/skyward/persist");
+    if !skyward_block::mount::is_mount_point(at)? {
+        std::fs::create_dir_all(at).with_context(|| format!("make {}", at.display()))?;
+        skyward_block::mount::mount(&Path::new("/dev/block/by-name/persist"), at, "ext4", &[])?;
+    }
+    Ok(at.to_path_buf())
+}
+
+/// The passwords saved for networks, by the network's name, read from
+/// persist; a partition that will not read gives none rather than failing
+/// the page that shows the networks.
+pub fn saved_passwords() -> std::collections::HashMap<Vec<u8>, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(at) = persist() else { return out };
+    let Ok(text) = fs::read_to_string(at.join("skyward-wifi")) else { return out };
+    for line in text.lines() {
+        let Some((name, password)) = line.split_once('\t') else { continue };
+        if let Ok(ssid) = hex::decode(name) {
+            out.insert(ssid, password.to_string());
+        }
+    }
+    out
+}
+
+/// Remember `password` for the network called `ssid`, so that joining it
+/// again does not ask for it again.
+pub fn remember_password(ssid: &[u8], password: &str) -> Result<()> {
+    let at = persist()?;
+    let file = at.join("skyward-wifi");
+    let mut saved = saved_passwords();
+    saved.insert(ssid.to_vec(), password.to_string());
+    let mut text = String::new();
+    for (name, password) in &saved {
+        text.push_str(&hex::encode(name));
+        text.push('\t');
+        text.push_str(password);
+        text.push('\n');
+    }
+    fs::write(&file, text).with_context(|| format!("write {}", file.display()))?;
+    Ok(())
+}
+
 /// How long the driver may take to make its interface, the chip's firmware
 /// loading meanwhile.
 const INTERFACE_WAIT: Duration = Duration::from_secs(20);
@@ -389,18 +439,75 @@ impl Station {
     }
 
     fn read_scan(&mut self) -> Result<()> {
-        let r = self.running.as_mut().expect("scan results come from a supplicant running");
         let mut found = Vec::new();
         let mut first = 0;
         loop {
+            let r = self.running.as_mut().expect("scan results come from a supplicant running");
             let page = supplicant::bss_list(&r.control.ask(&supplicant::bss_command(first))?)?;
             let Some(last) = page.last() else { break };
             first = last.id + 1;
             found.extend(page);
         }
         self.state.networks = wlan::networks(&found);
-        r.found = found;
+        if let Some(r) = &mut self.running {
+            r.found = found;
+        }
+        // Reach a saved network without the page being used: the first
+        // scan after the WLAN comes up joins the strongest whose password
+        // is kept.
+        self.auto_join();
         Ok(())
+    }
+
+    /// Join the strongest network whose password is already saved, when
+    /// none is joined yet or the last try found nothing. A network the
+    /// scan did not see is probed as hidden, which is how an access point
+    /// that hides its name answers; a password that does not work is not
+    /// tried again each scan.
+    fn auto_join(&mut self) {
+        // A try that failed to find the network or the supplicant is worth
+        // repeating on the next scan; a wrong password is not.
+        match &self.state.joined {
+            Some(j) if matches!(j.stage, Stage::Failed | Stage::NotFound) => {
+                let _ = skyward_sys::kmsg(&format!("auto-join: retrying after {:?}", j.stage));
+                self.state.joined = None;
+            }
+            Some(_) => return,
+            None => {}
+        }
+        let saved = saved_passwords();
+        if saved.is_empty() {
+            let _ = skyward_sys::kmsg("auto-join: no saved passwords");
+            return;
+        }
+        // A network the scan saw comes first, strongest first; one it did
+        // not is still worth a hidden probe, as the page does by hand.
+        let seen = self.state.networks.iter().find(|n| saved.contains_key(&n.ssid)).cloned();
+        let target = match seen {
+            Some(n) => Some((n.ssid, n.name, n.security, false)),
+            None => match saved.keys().find(|ssid| !self.state.networks.iter().any(|n| &n.ssid == *ssid)).cloned() {
+                Some(unseen) => {
+                    let name = String::from_utf8_lossy(&unseen).into_owned();
+                    Some((unseen, name, skyward_net::supplicant::Security::Psk, true))
+                }
+                None => None,
+            },
+        };
+        let Some((ssid, name, security, hidden)) = target else {
+            let seen: Vec<String> = self.state.networks.iter().map(|n| n.name.clone()).collect();
+            let kept: Vec<String> = saved.keys().map(|k| String::from_utf8_lossy(k).into_owned()).collect();
+            let _ = skyward_sys::kmsg(&format!("auto-join: none of {seen:?} is in {kept:?}"));
+            return;
+        };
+        let Some(password) = saved.get(&ssid).cloned() else { return };
+        let mut joined = Joined { ssid, name, security, stage: Stage::Joining };
+        if let Err(e) = self.join(&joined, &password) {
+            let _ = skyward_sys::kmsg(&format!("auto-joining {} failed: {e:#}", joined.name));
+            joined.stage = Stage::Failed;
+        } else {
+            let _ = skyward_sys::kmsg(&format!("auto-joining {}{}", joined.name, if hidden { " (hidden)" } else { "" }));
+        }
+        self.state.joined = Some(joined);
     }
 
     fn joining(&mut self, told: &Told) {
@@ -630,6 +737,14 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
     if !net.exists() {
         for file in &cfg.firmware {
             place(file)?;
+        }
+        if !cfg.pre_modules.is_empty() {
+            for path in skyward_modules::load(modules, &cfg.pre_modules)? {
+                skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
+            }
+            for w in &cfg.pre_writes {
+                fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
+            }
         }
         for path in skyward_modules::load(modules, &cfg.modules)? {
             skyward_sys::kmsg(&format!("loaded {}", path.display()))?;

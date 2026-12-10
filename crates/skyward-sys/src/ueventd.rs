@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 
 /// Where the phone keeps the rules for its own device nodes, and the names
-/// its own partitions give to the accounts those rules name.
-pub const RULE_FILES: [&str; 2] = ["/vendor/etc/ueventd.rc", "/odm/etc/ueventd.rc"];
+/// its own partitions give to the accounts those rules name. The recovery's
+/// own copy is read first, as the phone's init reads it, so what the
+/// phone's partitions describe has the say over it.
+pub const RULE_FILES: [&str; 3] = ["/system/etc/ueventd.rc", "/vendor/etc/ueventd.rc", "/odm/etc/ueventd.rc"];
 pub const PASSWD_FILES: [&str; 2] = ["/vendor/etc/passwd", "/odm/etc/passwd"];
 pub const GROUP_FILES: [&str; 2] = ["/vendor/etc/group", "/odm/etc/group"];
 

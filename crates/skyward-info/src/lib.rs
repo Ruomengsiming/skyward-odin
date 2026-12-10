@@ -166,7 +166,10 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
         ram_kib: mem_total(&read("/proc/meminfo")?)?,
         panel: (d.width > 0 && d.height > 0).then_some((d.width, d.height)),
         screen: d.diagonal,
-        os_version: system.get(&cfg.device.os_version_prop),
+        os_version: system
+            .get(&cfg.device.os_version_prop)
+            .or_else(|| system.get("ro.build.version.incremental"))
+            .or_else(|| system.get("ro.vendor.build.version.incremental")),
         android: system.get("ro.build.version.release"),
         locale: system.get("ro.product.locale"),
         time_zone: system.get(TIME_ZONE).filter(|zone| !zone.is_empty()),
@@ -243,9 +246,12 @@ impl SystemProps {
         if !skyward_config::ramdisk::in_recovery() {
             return Ok(SystemProps::Running);
         }
-        let read = match skyward_vab::current_slot()? {
-            Some(slot) => installed_props(slot),
-            None => Ok(HashMap::new()),
+        // The recovery runs from its own slot; the installed system whose
+        // build.prop the pages describe is the other one's, whose
+        // partitions are the ones mounted under /mnt/system and /vendor.
+        let read = match system_slot() {
+            Ok(slot) => installed_props(slot),
+            Err(e) => Err(e),
         };
         let why = read.as_ref().err().map(|e| format!("{e:#}"));
         if PROPS_UNREAD.lock().expect("nothing panics while it is held").untold(why.as_deref()) {
@@ -260,6 +266,17 @@ impl SystemProps {
             SystemProps::Installed(props) => props.get(name).cloned(),
         }
     }
+}
+
+/// The slot the installed system runs from: the recovery's own slot is
+/// where this recovery lives, and the system is in the other.
+fn system_slot() -> Result<skyward_vab::Slot> {
+    let booted = skyward_vab::current_slot()?.context("only an A/B phone has an installed system in a slot")?;
+    Ok(match skyward_block::system_slot_suffix()?.as_deref() {
+        Some("_a") => skyward_vab::Slot::A,
+        Some("_b") => skyward_vab::Slot::B,
+        _ => booted.other(),
+    })
 }
 
 /// The order init reads build.prop files in at boot; later files override

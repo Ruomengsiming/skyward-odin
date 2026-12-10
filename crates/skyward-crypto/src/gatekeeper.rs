@@ -144,7 +144,12 @@ impl<'a> Gatekeeper<'a> {
     pub fn open(binder: &'a skyward_binder::driver::Binder, hardware: &'a skyward_binder::driver::Binder) -> Result<Gatekeeper<'a>> {
         use skyward_binder::{hidl, service};
         let not_running = |name: &str| format!("{name} is not running; the phone's credential service has to be started first");
-        if service::declared(binder, SERVICE)? {
+        // The AIDL directory does not run on this phone, so asking it
+        // whether the newer kind is described fails rather than answering
+        // no; that is taken as there being none of it, and the older kind
+        // over the hardware driver is asked instead, which is the one the
+        // recovery starts.
+        if service::declared(binder, SERVICE).unwrap_or(false) {
             let device = service::find(binder, SERVICE)?.with_context(|| not_running(SERVICE))?;
             return Ok(Gatekeeper::Newer(device));
         }

@@ -83,7 +83,13 @@ pub fn start(programs: &[Started], libraries: Option<&Path>) -> Result<()> {
         let waiting = s.clone();
         let name = Path::new(&s.path).file_name().map_or_else(|| s.path.clone(), |n| n.to_string_lossy().into_owned());
         thread::Builder::new().name(name).spawn(move || supervise(&s, &who, &given)).context("start a supervising thread")?;
-        ready(&waiting)?;
+        // A service that has not registered yet is kept running by its
+        // supervisor, and the ones after it are started all the same: a
+        // program that waits on one that never comes would hold up every
+        // service behind it, the boot control among them.
+        if let Err(e) = ready(&waiting) {
+            skyward_sys::kmsg(&format!("not ready yet: {e:#}"))?;
+        }
     }
     Ok(())
 }
@@ -385,7 +391,10 @@ fn ready(s: &Service) -> Result<()> {
         (_, _, Some(n)) => format!("registered no {n}"),
         _ => return Ok(()),
     };
-    let until = Instant::now() + READY_TIMEOUT;
+    // A short wait: the ones that do come, come at once, and one that does
+    // not is left to its supervisor rather than holding up the services
+    // behind it.
+    let until = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(name) = &s.ready_property
             && skyward_sys::prop(name).is_some_and(|v| !v.is_empty())

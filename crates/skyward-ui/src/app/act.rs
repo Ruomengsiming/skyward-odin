@@ -298,19 +298,36 @@ impl App {
                 self.refresh();
             }
             Action::ExportLogs => {
-                let ([recovery, kernel], storage) = (self.state.logs, self.state.logs_to == 1);
-                if !recovery && !kernel {
+                let ([recovery, kernel, logcat], storage) = (self.state.logs, self.state.logs_to == 1);
+                if !recovery && !kernel && !logcat {
                     self.say(l.pick(texts::toast::CHOOSE_LOGS), now);
                 } else if storage && !self.state.data.storage_open() {
                     self.say(l.pick(DECRYPT_FIRST), now);
                 } else {
-                    return vec![Effect::ExportLogs { recovery, kernel, storage }];
+                    return vec![Effect::ExportLogs { recovery, kernel, logcat, storage }];
                 }
             }
             Action::PickSlot(slot) => {
                 self.state.next_slot = Some(slot);
                 self.refresh();
             }
+            Action::MagiskEnabled { index, enabled } => {
+                let Some(Ok(info)) = &self.state.magisk else { return Vec::new() };
+                let Some(module) = info.modules.get(index) else { return Vec::new() };
+                return vec![Effect::MagiskEnabled { id: module.id.clone(), enabled }];
+            }
+            Action::MagiskRemove(index) => {
+                let Some(Ok(info)) = &self.state.magisk else { return Vec::new() };
+                let Some(module) = info.modules.get(index) else { return Vec::new() };
+                return vec![Effect::MagiskRemove(module.id.clone())];
+            }
+            Action::CheckMagisk => {
+                if matches!(self.state.magisk_check, MagiskCheck::Idle | MagiskCheck::Failed(_)) {
+                    self.state.magisk_check = MagiskCheck::Asking;
+                    return vec![Effect::CheckMagisk];
+                }
+            }
+            Action::InstallMagisk(channel) => return vec![Effect::InstallMagisk(channel)],
             Action::Type(cap) if self.screen() == Screen::Terminal => return self.term_typed(cap),
             Action::Type(cap) if self.screen() == Screen::Editor => self.edit_typed(cap),
             Action::Type(cap) => return self.type_key(cap, now),
@@ -410,7 +427,19 @@ impl App {
                 match network.security {
                     Security::Wep => self.say(l.pick(texts::toast::WEP_UNSUPPORTED), now),
                     Security::Enterprise => self.say(l.pick(texts::toast::ENTERPRISE_UNSUPPORTED), now),
-                    s if s.password() => self.ask_password(network),
+                    s if s.password() => {
+                        // A password already given for this network joins
+                        // it at once, without asking for it again.
+                        if let Some(password) = self.state.saved.get(&network.ssid).cloned() {
+                            return vec![Effect::JoinWlan {
+                                ssid: network.ssid,
+                                name: network.name,
+                                security: network.security,
+                                password: Secret(password),
+                            }];
+                        }
+                        self.ask_password(network);
+                    }
                     _ => {
                         return vec![Effect::JoinWlan {
                             ssid: network.ssid,
@@ -461,11 +490,23 @@ impl App {
                 self.open(Screen::WlanAdd);
             }
             Action::TypeInto(field) => {
-                let a = self.state.adding.as_mut().expect("the fields are on the page that adds a network");
-                if a.field != field {
+                let name = {
+                    let a = self.state.adding.as_mut().expect("the fields are on the page that adds a network");
+                    if a.field == field {
+                        return Vec::new();
+                    }
                     a.field = field;
-                    self.refresh();
+                    a.name.clone()
+                };
+                // A password already given for this name, as one for a
+                // network that hides its name is given again here, fills
+                // the field so that it need not be typed a second time.
+                if field == Field::Password
+                    && let Some(password) = self.state.saved.get(name.as_bytes()).cloned()
+                {
+                    self.state.password = password;
                 }
+                self.refresh();
             }
             Action::ChooseSecurity => {
                 self.state.adding.as_mut().expect("the protection is on the page that adds a network").choosing = true;
@@ -653,7 +694,13 @@ impl App {
                     match refused(l, network.security, &self.state.password) {
                         Some(why) => self.say(why, now),
                         None => {
-                            let password = Secret(std::mem::take(&mut self.state.password));
+                            let password = std::mem::take(&mut self.state.password);
+                            // Kept here too, so that joining this network
+                            // again in the same run does not ask again; the
+                            // runner keeps it on the phone's persist
+                            // partition besides, for the runs after this.
+                            self.state.saved.insert(network.ssid.clone(), password.clone());
+                            let password = Secret(password);
                             let mut fx = self.back(now);
                             fx.push(Effect::JoinWlan { ssid: network.ssid, name: network.name, security: network.security, password });
                             return fx;
@@ -680,10 +727,16 @@ impl App {
                         }
                         None => {
                             let (name, security) = (a.name.clone(), a.security);
-                            let password = match security.password() {
-                                true => Secret(std::mem::take(&mut self.state.password)),
-                                false => Secret::default(),
+                            let typed = match security.password() {
+                                true => std::mem::take(&mut self.state.password),
+                                false => String::new(),
                             };
+                            // Kept here too, so that adding this network
+                            // again does not ask for its password again.
+                            if !typed.is_empty() {
+                                self.state.saved.insert(name.clone().into_bytes(), typed.clone());
+                            }
+                            let password = Secret(typed);
                             let mut fx = self.back(now);
                             fx.push(Effect::JoinWlan { ssid: name.clone().into_bytes(), name, security, password });
                             return fx;

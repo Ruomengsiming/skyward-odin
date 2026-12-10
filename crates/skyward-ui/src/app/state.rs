@@ -85,7 +85,7 @@ pub struct State {
     /// Backing up or restoring under way, or how it last ended.
     pub backup_job: Option<BackupJob>,
     /// Which logs to export: the recovery's, the kernel's.
-    pub logs: [bool; 2],
+    pub logs: [bool; 3],
     /// Where the logs go: 0 for the temporary folder, 1 for internal
     /// storage.
     pub logs_to: usize,
@@ -180,6 +180,9 @@ pub struct State {
     /// network, and whether it shows.
     pub password: String,
     pub show_password: bool,
+    /// Passwords saved for the networks they belong to, by name, so that
+    /// joining a network again does not ask for its password again.
+    pub saved: std::collections::HashMap<Vec<u8>, String>,
     /// The phone maker's update server is known, and the update page asks
     /// it.
     pub update_server: bool,
@@ -191,6 +194,10 @@ pub struct State {
     pub skyward_check: SkywardCheck,
     /// Updating Skyward, or how that last ended.
     pub skyward_job: Option<SkywardJob>,
+    /// What the recovery read of Magisk under /data/adb, once asked.
+    pub magisk: Option<Result<MagiskInfo, String>>,
+    /// How far asking Magisk's channel has come.
+    pub magisk_check: MagiskCheck,
     /// How fast data went over the network joined in the last second.
     pub traffic: Traffic,
 }
@@ -234,7 +241,7 @@ impl Default for State {
             backups: Vec::new(),
             restore: None,
             backup_job: None,
-            logs: [true, true],
+            logs: [true, true, true],
             logs_to: 0,
             boot_slots: None,
             next_slot: None,
@@ -274,11 +281,14 @@ impl Default for State {
             adding: None,
             password: String::new(),
             show_password: false,
+            saved: Default::default(),
             update_server: false,
             check: Check::Idle,
             have: Have::Nothing,
             download: None,
             skyward_check: SkywardCheck::Idle,
+            magisk: None,
+            magisk_check: MagiskCheck::Idle,
             skyward_job: None,
             traffic: Traffic::default(),
         }

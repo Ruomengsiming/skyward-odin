@@ -64,11 +64,59 @@ impl Message {
         self.data.extend_from_slice(&v.to_le_bytes());
     }
 
-    /// A run of bytes: the frame that says where they are, then an address
-    /// for the bytes themselves.
+    /// Where the next value will go, for a count written once the values it
+    /// counts have been written.
+    pub fn here(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Fill in a count left for later at `at`.
+    pub fn fill(&mut self, at: usize, v: u32) {
+        self.data[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// A run of bytes as a vector. HIDL hands a vector over as two objects
+    /// the driver copies: a frame holding where the bytes are and how many
+    /// there are, then the bytes themselves pointing back into that frame.
+    /// An empty vector still carries both objects; the second has no bytes.
     pub fn bytes(&mut self, value: &[u8]) {
-        let at = self.keep(value.to_vec());
-        self.framed(at, value.len(), value.len());
+        let at = if value.is_empty() {
+            // Keep a zero-length run so the address is still well formed.
+            self.keep(Vec::new())
+        } else {
+            self.keep(value.to_vec())
+        };
+        let _ = self.framed(at, value.len(), value.len());
+    }
+
+    /// A frame for a vector whose elements sit at `at`, counted `count`
+    /// times and taking `length` bytes together, followed by the elements
+    /// as one run the frame points at. The answer is which address the
+    /// elements are, for a field inside them to name as parent.
+    pub fn framed_bytes(&mut self, at: u64, count: usize, length: usize) -> usize {
+        self.framed(at, count, length)
+    }
+
+    /// Hold a struct's bytes and hand them over as one object the far side
+    /// reads field by field. Nested vectors inside the struct get their own
+    /// objects through [`Message::point_into`].
+    pub fn keep_struct(&mut self, bytes: Vec<u8>) -> usize {
+        let len = bytes.len();
+        let at = self.keep(bytes);
+        self.address(at, len, None)
+    }
+
+    /// Point a field inside a layout kept by `parent` at `value`, which is
+    /// how a vector nested in a struct is handed over. `offset` is how far
+    /// into the parent's bytes the field that names the vector sits. An
+    /// empty vector still gets an object; it simply has no bytes.
+    pub fn point_into(&mut self, parent: usize, offset: u64, value: &[u8]) {
+        let at = if value.is_empty() {
+            self.keep(Vec::new())
+        } else {
+            self.keep(value.to_vec())
+        };
+        self.address_field(at, value.len(), Some(parent), offset);
     }
 
     /// Text, which is a run of bytes with a terminator the count leaves
@@ -77,11 +125,11 @@ impl Message {
         let mut raw = value.as_bytes().to_vec();
         raw.push(0);
         let at = self.keep(raw);
-        self.framed(at, value.len(), value.len() + 1);
+        let _ = self.framed(at, value.len(), value.len() + 1);
     }
 
     /// Hold on to bytes the driver will read, and say where they are.
-    fn keep(&mut self, bytes: Vec<u8>) -> u64 {
+    pub fn keep(&mut self, bytes: Vec<u8>) -> u64 {
         let bytes = bytes.into_boxed_slice();
         let at = bytes.as_ptr() as u64;
         self.held.push(bytes);
@@ -89,8 +137,9 @@ impl Message {
     }
 
     /// The pair of addresses a run of bytes is written as: the frame, and
-    /// then the bytes it points at.
-    fn framed(&mut self, at: u64, count: usize, length: usize) {
+    /// then the bytes it points at. The answer is which address the bytes
+    /// are, for a field inside them to name as parent.
+    fn framed(&mut self, at: u64, count: usize, length: usize) -> usize {
         let mut frame = Vec::with_capacity(FRAME_BYTES);
         frame.extend_from_slice(&at.to_le_bytes());
         frame.extend_from_slice(&(count as u32).to_le_bytes());
@@ -98,13 +147,19 @@ impl Message {
         frame.extend_from_slice(&[0; 4]);
         let frame_at = self.keep(frame);
         let parent = self.address(frame_at, FRAME_BYTES, None);
-        self.address(at, length, Some(parent));
+        self.address(at, length, Some(parent))
     }
 
     /// Write an address among the values and say where it sits, which is
     /// how the driver finds it. The answer is which address this is, for
-    /// the one pointing inside it to name.
+    /// the one pointing inside it to name. `inside` names the address this
+    /// one points into, and `field` is how far into that one the pointer
+    /// lives, which for a vector's own frame is its first field.
     fn address(&mut self, at: u64, length: usize, inside: Option<usize>) -> usize {
+        self.address_field(at, length, inside, 0)
+    }
+
+    fn address_field(&mut self, at: u64, length: usize, inside: Option<usize>, field: u64) -> usize {
         let which = self.addresses.len();
         self.addresses.push(self.data.len() as u64);
         self.data.extend_from_slice(&ADDRESS.to_le_bytes());
@@ -112,8 +167,7 @@ impl Message {
         self.data.extend_from_slice(&at.to_le_bytes());
         self.data.extend_from_slice(&(length as u64).to_le_bytes());
         self.data.extend_from_slice(&(inside.unwrap_or(0) as u64).to_le_bytes());
-        // The address inside the frame is the frame's first field.
-        self.data.extend_from_slice(&0u64.to_le_bytes());
+        self.data.extend_from_slice(&field.to_le_bytes());
         self.pointed += (length as u64).next_multiple_of(WORD);
         which
     }
@@ -161,6 +215,16 @@ impl<'a> Answer<'a> {
         Ok(i32::from_le_bytes(self.take(4)?.try_into().expect("four bytes")))
     }
 
+    /// A number the far side wrote where it falls, which this layout does
+    /// for the plain numbers among its values.
+    pub fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("four bytes")))
+    }
+
+    pub fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("eight bytes")))
+    }
+
     /// A truth value: a byte, padded to four as everything is.
     pub fn bool(&mut self) -> Result<bool> {
         Ok(self.take(4)?[0] != 0)
@@ -181,6 +245,71 @@ impl<'a> Answer<'a> {
             bail!("the service left out something the call asked for");
         }
         Ok(unsafe { std::slice::from_raw_parts(at as *const u8, length as usize) })
+    }
+
+    /// A vector the far side answered with: a frame saying where the bytes
+    /// are and how many there are, then the bytes themselves. The answer is
+    /// the bytes; a vector of nothing is an empty slice.
+    pub fn vector(&mut self) -> Result<&'a [u8]> {
+        let frame = self.take(ADDRESS_BYTES)?;
+        let kind = u32::from_le_bytes(frame[0..4].try_into().expect("four bytes"));
+        if kind != ADDRESS {
+            bail!("the reply holds {kind:#x} where a vector's frame was expected");
+        }
+        let frame_at = u64::from_le_bytes(frame[8..16].try_into().expect("eight bytes"));
+        if frame_at == 0 {
+            // Nothing was kept for the frame, so the vector is empty.
+            self.skip_vector_body();
+            return Ok(&[]);
+        }
+        let header = unsafe { std::slice::from_raw_parts(frame_at as *const u8, FRAME_BYTES) };
+        let at = u64::from_le_bytes(header[0..8].try_into().expect("eight bytes"));
+        let size = u32::from_le_bytes(header[8..12].try_into().expect("four bytes")) as usize;
+        self.skip_vector_body();
+        if size == 0 || at == 0 {
+            return Ok(&[]);
+        }
+        Ok(unsafe { std::slice::from_raw_parts(at as *const u8, size) })
+    }
+
+    /// Step over the object holding a vector's bytes when one follows the
+    /// frame, which it does only when the vector counted something.
+    fn skip_vector_body(&mut self) {
+        if self.at + ADDRESS_BYTES <= self.data.len() {
+            let kind = u32::from_le_bytes(
+                self.data[self.at..self.at + 4]
+                    .try_into()
+                    .expect("four bytes"),
+            );
+            if kind == ADDRESS {
+                let _ = self.take(ADDRESS_BYTES);
+            }
+        }
+    }
+
+    /// A struct the far side answered with: one object holding the struct's
+    /// own bytes, which nested vectors inside it point into through the
+    /// objects that follow.
+    pub fn structure(&mut self) -> Result<&'a [u8]> {
+        self.pointed()
+    }
+
+    /// The vector nested at `offset` inside a struct whose bytes are
+    /// `layout`: the driver rewrote the field to name the bytes, which are
+    /// read where they now lie.
+    pub fn nested_vector(layout: &'a [u8], offset: usize) -> Result<&'a [u8]> {
+        if layout.len() < offset + FRAME_BYTES {
+            bail!("a struct of {} bytes has no vector at {offset}", layout.len());
+        }
+        let at = u64::from_le_bytes(layout[offset..offset + 8].try_into().expect("eight bytes"));
+        let size = u32::from_le_bytes(layout[offset + 8..offset + 12].try_into().expect("four bytes")) as usize;
+        if size == 0 {
+            return Ok(&[]);
+        }
+        if at == 0 {
+            bail!("the service left out the bytes of a vector it counted");
+        }
+        Ok(unsafe { std::slice::from_raw_parts(at as *const u8, size) })
     }
 
     /// Text the far side wrote as its own value rather than as a frame.

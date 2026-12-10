@@ -91,32 +91,65 @@ fn older<T>(
     answer(&mut read)
 }
 
+/// The slot a number the boot control gave names.
+fn finish_active(number: i32) -> Result<Slot> {
+    match number {
+        0 => Ok(Slot::A),
+        1 => Ok(Slot::B),
+        other => bail!("the boot control says slot {other} starts next"),
+    }
+}
+
 impl<'a> BootControl<'a> {
     /// Reach the running boot control: the newer kind through `binder`
     /// where the phone describes one, the older kind through `hardware`
     /// otherwise. Say so where it is not running.
     pub fn open(binder: &'a Binder, hardware: &'a Binder) -> Result<BootControl<'a>> {
         let not_running = |name: &str| format!("{name} is not running; the phone's boot control has to be started first");
-        if service::declared(binder, SERVICE)? {
+        if service::declared(binder, SERVICE).unwrap_or(false) {
             let control = service::find(binder, SERVICE)?.with_context(|| not_running(SERVICE))?;
             return Ok(BootControl::Newer(control));
         }
-        let control = hidl::find(hardware, HARDWARE_SERVICE, INSTANCE)?.with_context(|| not_running(HARDWARE_SERVICE))?;
-        Ok(BootControl::Older(control))
+        // The older kind is registered under the version it was built as,
+        // which differs from phone to phone; each version's methods are
+        // called by the name of the version they came with, so whichever
+        // answers is taken.
+        for version in [HARDWARE_SERVICE, MERGE, FIRST] {
+            if let Some(handle) = hidl::find(hardware, version, INSTANCE)? {
+                return Ok(BootControl::Older(handle));
+            }
+        }
+        bail!("{HARDWARE_SERVICE} is not running; the phone's boot control has to be started first")
     }
 
-    /// The slot the bootloader starts next.
+/// The slot the bootloader starts next.
     pub fn active(&self) -> Result<Slot> {
         let number = match self {
             BootControl::Newer(c) => newer(c, GET_ACTIVE, |_| {}, |r| r.i32()),
-            BootControl::Older(c) => older(c, HARDWARE_SERVICE, ACTIVE, |_| {}, |r| r.i32()),
+            BootControl::Older(c) => {
+                // The version that tells which slot starts next differs from
+                // phone to phone; whichever answers is taken. Some @1.1
+                // services (this phone's among them) have no getActiveBootSlot
+                // at all and answer -74 for it; the slot the phone runs from
+                // is then the best there is, as start_system takes it.
+                let mut last = None;
+                for interface in [HARDWARE_SERVICE, MERGE, FIRST] {
+                    match older(c, interface, ACTIVE, |_| {}, |r| r.i32()) {
+                        Ok(number) => return finish_active(number),
+                        Err(e) => last = Some(e),
+                    }
+                }
+                if let Some(e) = last.filter(|e| !format!("{e:#}").contains("-74")) {
+                    return Err(e).context("ask which slot starts next");
+                }
+                // getActiveBootSlot is not served: the booted slot is what
+                // the bootloader last started, and what it will start again
+                // unless something switched it while the phone ran.
+                return crate::current_slot()?.context("the phone says no slot runs from it");
+            }
         }
         .context("ask which slot starts next")?;
-        match number {
-            0 => Ok(Slot::A),
-            1 => Ok(Slot::B),
-            other => bail!("the boot control says slot {other} starts next"),
-        }
+        finish_active(number)
     }
 
     /// What it holds of the slots now.
@@ -209,4 +242,40 @@ fn answered(read: &mut Answer) -> Result<bool> {
         NO => Ok(false),
         other => bail!("the boot control answered {other}"),
     }
+}
+
+/// Have the bootloader start the slot the installed system's boot image is
+/// in, for a recovery that runs from a boot partition of its own: on a
+/// phone without a recovery partition the system is in the other slot's
+/// boot, and a plain reboot would come back here. Where the phone has
+/// recovery partitions the active slot already starts the system, and
+/// nothing is done. An update that switched slots left the active slot on
+/// the system already; switching to the other slot would undo it, so the
+/// active slot is read where the phone's boot control can tell it, and
+/// only a recovery slot still active is switched away from.
+#[cfg(target_os = "android")]
+pub fn start_system() -> Result<()> {
+    use std::path::Path;
+    // A phone with recovery partitions keeps the system in the boot
+    // partitions of whichever slot starts; the active slot is already it.
+    let by_name = Path::new(skyward_block::BY_NAME);
+    if by_name.join("recovery_a").try_exists().unwrap_or(false) && by_name.join("recovery_b").try_exists().unwrap_or(false) {
+        return Ok(());
+    }
+    // Not A/B: there is no other slot to switch to.
+    let Some(current) = crate::current_slot()? else { return Ok(()) };
+    let (binder, hardware) = (skyward_binder::driver::Binder::open()?, skyward_binder::driver::Binder::hardware()?);
+    let control = BootControl::open(&binder, &hardware)?;
+    // Where the phone's boot control will not say which slot starts next
+    // (a @1.1 service without getActiveBootSlot), the recovery's own slot
+    // is the one running, and the system is in the other.
+    let active = control.active().ok();
+    let want = match active {
+        // Already on the system's slot: an update switched to it, or the
+        // user picked it on the slot page.
+        Some(slot) if slot != current => return Ok(()),
+        _ => current.other(),
+    };
+    control.set_active(want)?;
+    Ok(())
 }

@@ -689,6 +689,7 @@ mod tests {
             Screen::SkywardUpdate,
             Screen::License,
             Screen::FontLicense,
+            Screen::Magisk,
             Screen::Slot,
             Screen::Fastboot,
             Screen::Erase,

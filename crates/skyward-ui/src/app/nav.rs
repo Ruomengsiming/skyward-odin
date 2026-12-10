@@ -288,6 +288,14 @@ impl App {
             Screen::Filesystems => vec![Effect::ReadFilesystems],
             Screen::Slot | Screen::Reboot => vec![Effect::ReadSlots],
             Screen::Systems => vec![Effect::ReadSystems],
+            Screen::Magisk => {
+                let mut fx = vec![Effect::ReadMagisk];
+                if matches!(self.state.magisk_check, MagiskCheck::Idle | MagiskCheck::Failed(_)) && self.state.online() {
+                    self.state.magisk_check = MagiskCheck::Asking;
+                    fx.push(Effect::CheckMagisk);
+                }
+                fx
+            }
             Screen::Restore => vec![self.find_backups()],
             Screen::Files => vec![Effect::ReadDir(self.state.files.path.clone())],
             Screen::Choose(place) if self.state.place_open(place) => vec![Effect::ReadPlace(place, self.state.folder(s).path.clone())],

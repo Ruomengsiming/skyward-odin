@@ -15,3 +15,10 @@ NOTES.md
 TODO.md
 *.draft.md
 notes/
+
+# Build outputs (images and intermediate packs)
+*.img
+*.raw
+/out/
+/odin-libs/
+skyward-odin*.img

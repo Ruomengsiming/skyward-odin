@@ -35,6 +35,20 @@ pub fn hash_with_prefix(prefix: &[u8], data: &[u8]) -> Vec<u8> {
     h.finalize().to_vec()
 }
 
+/// keystore2 prefixes blobs it stores with `pKMblob` + a flag byte so it can
+/// tell real KeyMaster blobs from soft-KeyMint ones. The keymaster HAL wants
+/// the raw blob without that8-byte prefix. A blob that does not start with
+/// the magic is left alone (blobs written before keystore2 have no prefix).
+pub fn strip_km_prefix(blob: &[u8]) -> Vec<u8> {
+    const MAGIC: &[u8] = b"pKMblob";
+    const PREFIX_LEN: usize = 8; //7-byte magic +1 flag byte
+    if blob.len() >= PREFIX_LEN && &blob[..MAGIC.len()] == MAGIC && (blob[MAGIC.len()] == 0 || blob[MAGIC.len()] == 1) {
+        blob[PREFIX_LEN..].to_vec()
+    } else {
+        blob.to_vec()
+    }
+}
+
 /// Where a wrapped key's wrapping comes from.
 pub enum Unwrap<'a, K: Decryptor> {
     /// The phone's key service holds the wrapping key in hardware. Nothing
@@ -48,9 +62,11 @@ pub enum Unwrap<'a, K: Decryptor> {
 
 /// What can undo an AES-GCM encryption bound to an application id. The key
 /// service on the phone is the one that can; naming it this way keeps the
-/// key handling testable away from a phone.
+/// key handling testable away from a phone. A key guarded by a screen lock
+/// takes the note the secure world wrote when it was answered, which a key
+/// the phone holds for itself does not.
 pub trait Decryptor {
-    fn gcm_decrypt(&self, key_blob: &[u8], app_id: &[u8], nonce: &[u8], body: &[u8]) -> Result<Vec<u8>>;
+    fn gcm_decrypt(&self, key_blob: &[u8], app_id: &[u8], nonce: &[u8], body: &[u8], note: Option<&crate::token::Token>) -> Result<Vec<u8>>;
 }
 
 /// One wrapped key as Android leaves it on disk.
@@ -70,14 +86,35 @@ impl StoredKey {
             bail!("{} is written in layout {}, Skyward reads layout {VERSION}", dir.display(), version.trim());
         }
         if dir.join(FN_STRETCHING).exists() {
-            bail!("{} was written by an Android too old for Skyward to read", dir.display());
+            // Android writes this file when a password stretches the key
+            // wrapping; "nopassword" is what a hardware-held key with no
+            // credential has (the metadata and DE keys), and "none" is
+            // what this phone's vold writes for a CE key whose wrapping
+            // comes from the synthetic password rather than from a
+            // password typed at this directory. Either way nothing here
+            // stretches a credential: a real scrypt line is a password
+            // Skyward does not ask for at this layer.
+            let stretching = fs::read_to_string(dir.join(FN_STRETCHING)).with_context(|| format!("read {}", dir.join(FN_STRETCHING).display()))?;
+            let stretching = stretching.trim();
+            if stretching != "nopassword" && stretching != "none" {
+                bail!("{} is stretched with a password Skyward does not ask for", dir.display());
+            }
         }
         let secdiscardable_hash = match dir.join(FN_SECDISCARDABLE).exists() {
             true => hash_with_prefix(SECDISCARDABLE_PREFIX, &read(FN_SECDISCARDABLE)?),
             false => Vec::new(),
         };
         let key_blob = match dir.join(FN_KEY_BLOB).exists() {
-            true => Some(read(FN_KEY_BLOB)?),
+            true => {
+                let raw = read(FN_KEY_BLOB)?;
+                let stripped = strip_km_prefix(&raw);
+                // TEMP: log blob sizes.
+                let _ = std::fs::write(
+                    "/skyward/run/blob.txt",
+                    format!("raw={} stripped={} first8={:02x?}\n", raw.len(), stripped.len(), &raw[..8.min(raw.len())]),
+                );
+                Some(stripped)
+            }
             false => None,
         };
         Ok(StoredKey { encrypted: read(FN_ENCRYPTED_KEY)?, key_blob, secdiscardable_hash })
@@ -92,9 +129,30 @@ impl StoredKey {
         id
     }
 
+    /// What a key the key service holds for itself is bound to, which is
+    /// what the service is told when the key is used.
+    pub fn binding(&self) -> Vec<u8> {
+        self.app_id(&[])
+    }
+
+    /// The key service's own record of the key, as it was read off the
+    /// partition, where the key is wrapped by the service rather than by a
+    /// secret.
+    pub fn key_blob(&self) -> Option<&[u8]> {
+        self.key_blob.as_deref()
+    }
+
     /// What the phone's key service says the wrapping key may be used for.
     #[cfg(target_os = "android")]
     pub fn authorizations(&self, service: &crate::keymint::KeyMint) -> Result<Vec<(i32, i64)>> {
+        let blob = self.key_blob.as_ref().context("this key is wrapped by a secret, not by the key service")?;
+        service.authorizations(blob, &self.app_id(&[]))
+    }
+
+    /// What the older key service says the wrapping key may be used for,
+    /// which is the service this phone's firmware actually runs.
+    #[cfg(target_os = "android")]
+    pub fn authorizations_hidl(&self, service: &crate::keymaster_hidl::KeymasterHidl) -> Result<Vec<(i32, crate::keymaster_hidl::TagValue)>> {
         let blob = self.key_blob.as_ref().context("this key is wrapped by a secret, not by the key service")?;
         service.authorizations(blob, &self.app_id(&[]))
     }
@@ -111,7 +169,9 @@ impl StoredKey {
                     .key_blob
                     .as_ref()
                     .context("this key is wrapped by a secret, and none was given")?;
-                service.gcm_decrypt(blob, &self.app_id(&[]), nonce, body)
+                // A key the phone holds for itself is guarded by no screen
+                // lock, so it takes no note.
+                service.gcm_decrypt(blob, &self.app_id(&[]), nonce, body, None)
             }
             Unwrap::Secret(secret) => decrypt_with_secret(&self.app_id(secret), nonce, body),
         }
@@ -164,7 +224,7 @@ mod tests {
     struct NoService;
 
     impl Decryptor for NoService {
-        fn gcm_decrypt(&self, _: &[u8], _: &[u8], _: &[u8], _: &[u8]) -> Result<Vec<u8>> {
+        fn gcm_decrypt(&self, _: &[u8], _: &[u8], _: &[u8], _: &[u8], _: Option<&crate::token::Token>) -> Result<Vec<u8>> {
             bail!("no key service here")
         }
     }
@@ -227,7 +287,15 @@ mod tests {
         fs::write(dir.join(FN_VERSION), "1").unwrap();
         fs::write(dir.join(FN_ENCRYPTED_KEY), [0u8; 64]).unwrap();
         fs::write(dir.join(FN_STRETCHING), "scrypt 15 8 1").unwrap();
-        assert!(refusal(&dir).contains("too old"), "{}", refusal(&dir));
+        assert!(refusal(&dir).contains("password"), "{}", refusal(&dir));
+        // "nopassword" is what a hardware-held key without a credential has:
+        // Android 14 writes it for the metadata key, and Skyward reads it.
+        fs::write(dir.join(FN_STRETCHING), "nopassword").unwrap();
+        assert!(StoredKey::load(&dir).is_ok());
+        // "none" is what this phone's vold writes for a CE key wrapped by
+        // the synthetic password rather than by a typed password.
+        fs::write(dir.join(FN_STRETCHING), "none").unwrap();
+        assert!(StoredKey::load(&dir).is_ok());
         fs::remove_file(dir.join(FN_STRETCHING)).unwrap();
         fs::write(dir.join(FN_VERSION), "2").unwrap();
         assert!(refusal(&dir).contains("layout 2"), "{}", refusal(&dir));

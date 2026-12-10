@@ -1,8 +1,9 @@
 use crate::app::{
     Action, BackupAt, BackupEnd, BackupJob, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
-    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keys, Pick, Place, Region, Rows,
-    Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, Wipe,
-    ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, starting,
+    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keys, MagiskCheck, MagiskChannel, Pick,
+    Place, Region, Rows, Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target,
+    UsbDrive, UsbLink, Wipe, ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF,
+    TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, starting,
 };
 use crate::canvas::Canvas;
 use crate::color::Rgba;
@@ -96,6 +97,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::SkywardUpdate => skyward_update(cx),
         Screen::License => license(cx),
         Screen::FontLicense => font_license(cx),
+        Screen::Magisk => magisk(cx),
         Screen::Slot => slot(cx),
         Screen::Systems => systems(cx),
         Screen::Fastboot => fastboot(cx),
@@ -1897,6 +1899,7 @@ pub fn advanced(cx: &Ctx) -> Frame {
         Row::new(l.pick(texts::page::FILESYSTEMS)).icon(RED, Icon::Mount),
         Row::new(l.pick(texts::page::LOGS)).icon(ORANGE, Icon::Log),
         Row::new(l.pick(texts::page::UPDATE)).icon(GREEN, Icon::Layers).trail(Trail::Value(update_value(cx))),
+        Row::new(l.pick(texts::page::MAGISK)).icon(GREEN, Icon::Shield),
     ]);
     let out = hits(&tools.rows, &[
         Action::Open(Screen::Files),
@@ -1905,6 +1908,7 @@ pub fn advanced(cx: &Ctx) -> Frame {
         Action::Open(Screen::Filesystems),
         Action::Open(Screen::Logs),
         Action::Open(Screen::Update),
+        Action::Open(Screen::Magisk),
     ]);
     Frame::new(t, c, out, l.pick(texts::page::ADVANCED), top)
 }
@@ -3035,8 +3039,9 @@ pub fn logs(cx: &Ctx) -> Frame {
     let parts = widgets::list(&mut c, t, f, y, &[
         Row::new(l.pick(texts::logs::RECOVERY_LOG)).subtitle(l.pick(texts::logs::RECOVERY_LOG_NOTE)).trail(Trail::Check(s.logs[0])),
         Row::new(l.pick(texts::logs::KERNEL_LOG)).subtitle(l.pick(texts::logs::KERNEL_LOG_NOTE)).trail(Trail::Check(s.logs[1])),
+        Row::new(l.pick(texts::logs::LOGCAT_LOG)).subtitle(l.pick(texts::logs::LOGCAT_LOG_NOTE)).trail(Trail::Check(s.logs[2])),
     ]);
-    out.extend(hits(&parts.rows, &[Action::LogPart(0), Action::LogPart(1)]));
+    out.extend(hits(&parts.rows, &[Action::LogPart(0), Action::LogPart(1), Action::LogPart(2)]));
     let y = widgets::section(&mut c, t, f, parts.bottom, l.pick(texts::logs::SAVE_TO));
     let storage = l.pick(match cx.state.data.storage_open() {
         true => texts::logs::FOLDER,
@@ -3051,6 +3056,110 @@ pub fn logs(cx: &Ctx) -> Frame {
     let export = widgets::button(&mut c, t, f, y + t.m.dp(24.0), l.pick(texts::logs::EXPORT));
     out.push(Hit { rect: export, action: Action::ExportLogs });
     Frame::new(t, c, out, l.pick(texts::page::LOGS), top)
+}
+
+/// Magisk under /data/adb: the build the system carries, whether its
+/// channel has a newer one, and the modules with a switch each.
+pub fn magisk(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    let title = l.pick(texts::page::MAGISK);
+    let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::magisk::BUILD));
+    let info = match &s.magisk {
+        Some(Ok(info)) => info,
+        Some(Err(why)) => {
+            widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::magisk::NONE)).trail(Trail::None)]);
+            widgets::footnote(&mut c, t, f, y + t.m.dp(72.0), why);
+            return Frame::new(t, c, out, title, top);
+        }
+        None => return Frame::new(t, c, out, title, top),
+    };
+    // No Magisk yet: offer the zip that installs it, as TWRP does.
+    if !info.installed() {
+        let none = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::magisk::NONE)).icon(GREEN, Icon::Install).trail(Trail::Arrow)]);
+        out.extend(hits(&none.rows, &[Action::Open(Screen::Choose(Place::Storage))]));
+        let note = widgets::footnote(&mut c, t, f, none.bottom, l.pick(texts::magisk::INSTALL_NOTE));
+        return Frame::new(t, fit(c, t, note), out, title, top);
+    }
+    // Installed: show the build, offer one-click install over it and a zip.
+    let build = vec![Row::new(l.pick(texts::magisk::INSTALLED)).trail(Trail::Value(&info.version))];
+    let y = widgets::list(&mut c, t, f, y, &build).bottom;
+    let actions = widgets::list(
+        &mut c,
+        t,
+        f,
+        y,
+        &[
+            Row::new(l.pick(texts::magisk::ONE_CLICK)).icon(GREEN, Icon::Install).trail(Trail::Arrow),
+            Row::new(l.pick(texts::magisk::ONE_CLICK_ALPHA)).icon(GREEN, Icon::Install).trail(Trail::Arrow),
+            Row::new(l.pick(texts::magisk::REINSTALL)).icon(GREEN, Icon::Install).trail(Trail::Arrow),
+        ],
+    );
+    out.extend(hits(
+        &actions.rows,
+        &[
+            Action::InstallMagisk(MagiskChannel::Stable),
+            Action::InstallMagisk(MagiskChannel::Alpha),
+            Action::Open(Screen::Choose(Place::Storage)),
+        ],
+    ));
+    let y = actions.bottom;
+    // Asking the channel for a newer build, as the Skyward page does.
+    let y = match &s.magisk_check {
+        MagiskCheck::Asking => widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::update::CHECKING)).trail(Trail::None)]).bottom,
+        MagiskCheck::Answered(newest) => {
+            let (title, detail) = match newest.newer {
+                true => (texts::magisk::new_version(l, &newest.version), newest.url.clone()),
+                false => (l.pick(texts::update::UP_TO_DATE).to_string(), newest.version.clone()),
+            };
+            widgets::list(&mut c, t, f, y, &[Row::new(&title).icon(GREEN, Icon::Install).subtitle(&detail).trail(Trail::None)]).bottom
+        }
+        other => {
+            let mut row = Row::new(l.pick(texts::magisk::CHECK));
+            if !s.online() {
+                row = row.subtitle(l.pick(texts::update::WLAN_FIRST));
+            }
+            let check = widgets::list(&mut c, t, f, y, &[row]);
+            out.extend(hits(&check.rows, &[Action::CheckMagisk]));
+            match other {
+                MagiskCheck::Failed(why) => widgets::footnote(&mut c, t, f, check.bottom, why),
+                _ => check.bottom,
+            }
+        }
+    };
+    let y = widgets::section(&mut c, t, f, y, l.pick(texts::magisk::MODULES));
+    if info.modules.is_empty() {
+        let none = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::magisk::NO_MODULES)).trail(Trail::None)]);
+        return Frame::new(t, c, out, title, none.bottom);
+    }
+    let details: Vec<String> = info
+        .modules
+        .iter()
+        .map(|m| {
+            let state = match m.enabled {
+                true => l.pick(texts::magisk::ON),
+                false => l.pick(texts::magisk::OFF),
+            };
+            format!("{} · {}", m.version, state)
+        })
+        .collect();
+    let rows: Vec<Row> = info
+        .modules
+        .iter()
+        .zip(&details)
+        .map(|(m, detail)| Row::new(&m.name).subtitle(detail).trail(Trail::Switch(m.enabled)))
+        .collect();
+    let list = widgets::list(&mut c, t, f, y, &rows);
+    for (i, module) in info.modules.iter().enumerate() {
+        out.push(Hit {
+            rect: list.rows[i],
+            action: Action::MagiskEnabled { index: i, enabled: !module.enabled },
+        });
+    }
+    let y = widgets::footnote(&mut c, t, f, list.bottom, l.pick(texts::magisk::NEXT_BOOT));
+    Frame::new(t, fit(c, t, y), out, title, top)
 }
 
 /// The words the licence gives for a program's notice, which every

@@ -9,10 +9,18 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 /// takes: some fifty samples to each swing of the motor.
 pub(crate) const RATE: u32 = 8000;
 
-/// A made click: swings of the motor at its resonant frequency that drive
-/// it, then swings turned over that stop it, so that it does not ring on.
-const DRIVE_SWINGS: f32 = 2.0;
-const BRAKE_SWINGS: f32 = 1.5;
+/// A made click: swings at the motor's resonant frequency under an
+/// envelope that snaps up, holds near full, then eases down — a firm key
+/// press with enough body to feel, not a tap or a ring.
+const CLICK_SWINGS: f32 = 10.0;
+/// The click lasts about this many milliseconds: long enough to read as
+/// a deliberate press, short enough not to buzz.
+const CLICK_MS: f32 = 50.0;
+/// The share of the click spent rising to full.
+const CLICK_ATTACK: f32 = 0.12;
+/// The share of the click spent falling from full, after a hold at full
+/// drive so the motor actually bites.
+const CLICK_FALL: f32 = 0.35;
 /// The ticks of the screen going off by the power key, as the phone's own
 /// system plays them on the 17 Ultra, whose motor swings at [`TICKS_HZ`]:
 /// two crisp ticks, the second lighter, each six half-swings at about one
@@ -46,17 +54,42 @@ pub(crate) fn scaled(samples: &[i8], share: f32) -> Vec<i8> {
     samples.iter().map(|&sample| (f32::from(sample) * share).round() as i8).collect()
 }
 
-/// A click's samples at [`RATE`] for a motor that swings at `hz`: whole
-/// swings that drive it, then swings turned over that stop it.
+/// A click's samples at [`RATE`] for a motor that swings at `hz`: swings
+/// at that frequency under a fast-attack, long-fall envelope, as a
+/// volume key's click feels against the finger. The peak is scaled back
+/// to full scale so the envelope shapes the click without making the
+/// whole thing quieter than the driver can play.
 pub(crate) fn made(hz: f32) -> Vec<i8> {
-    let at = |swings: f32| (swings * RATE as f32 / hz).round() as usize;
-    let (drive, all) = (at(DRIVE_SWINGS), at(DRIVE_SWINGS + BRAKE_SWINGS));
-    (0..all)
+    let at_swings = |swings: f32| (swings * RATE as f32 / hz).round() as usize;
+    let by_ms = ((CLICK_MS * RATE as f32) / 1000.0).round() as usize;
+    let n = at_swings(CLICK_SWINGS).min(by_ms).max(2);
+    let mut samples: Vec<i8> = (0..n)
         .map(|i| {
-            let wave = (TAU * hz * i as f32 / RATE as f32).sin() * f32::from(i8::MAX);
-            (if i < drive { wave } else { -wave }).round() as i8
+            let u = i as f32 / (n - 1) as f32;
+            let envelope = if u < CLICK_ATTACK {
+                (FRAC_PI_2 * (u / CLICK_ATTACK)).sin()
+            } else if u < 1.0 - CLICK_FALL {
+                1.0
+            } else {
+                let d = (u - (1.0 - CLICK_FALL)) / CLICK_FALL;
+                (1.0 - d).powf(1.4)
+            };
+            let wave = (TAU * hz * i as f32 / RATE as f32).sin();
+            (envelope * wave * f32::from(i8::MAX)).round() as i8
         })
-        .collect()
+        .collect();
+    // The envelope keeps the peak short of full; lift the whole shape so
+    // the loudest sample is as far as the samples go.
+    if let Some(peak) = samples.iter().map(|&s| s.unsigned_abs()).max()
+        && peak > 0
+        && peak < i8::MAX as u8
+    {
+        let k = f32::from(i8::MAX) / f32::from(peak);
+        for s in &mut samples {
+            *s = (f32::from(*s) * k).round() as i8;
+        }
+    }
+    samples
 }
 
 /// The ticks at [`TICKS_RATE`] for a motor that swings at `hz`, still
@@ -85,15 +118,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_made_click_drives_whole_swings_then_turns_over() {
+    fn a_made_click_rises_fast_and_falls_slow_like_a_key_press() {
         let samples = made(172.4);
-        let drive = (DRIVE_SWINGS * RATE as f32 / 172.4).round() as usize;
-        assert_eq!(samples.len(), (3.5 * RATE as f32 / 172.4).round() as usize);
-        assert_eq!(samples[0], 0);
-        assert_eq!(*samples.iter().max().unwrap(), i8::MAX);
-        let quarter = (RATE as f32 / 172.4 / 4.0).round() as usize;
-        assert!(samples[quarter] > 120, "it rises first");
-        assert!(samples[drive + quarter] < -120, "it falls first once turned over");
+        assert!(samples.len() >= 2);
+        assert_eq!(samples[0], 0, "it starts still");
+        assert_eq!(*samples.last().unwrap(), 0, "it ends still");
+        let peak = samples.iter().copied().map(i8::unsigned_abs).max().unwrap();
+        assert!(peak > 100, "it still drives the motor in the middle: {peak}");
+        // Peak sits early-ish: short attack, a hold, then a fall.
+        let at = samples.iter().position(|&s| s.unsigned_abs() == peak).unwrap();
+        assert!(at * 2 < samples.len(), "the peak is in the first half: {at}/{}", samples.len());
+        // Duration is that of a key press, not a tick or a buzz.
+        let ms = samples.len() as f32 * 1000.0 / RATE as f32;
+        assert!((40.0..60.0).contains(&ms), "click lasts {ms:.1} ms");
+        let mut rose = false;
+        let mut fell = false;
+        for w in samples.windows(2) {
+            let (a, b) = (i8::from(w[0]).unsigned_abs(), i8::from(w[1]).unsigned_abs());
+            if b > a + 8 {
+                rose = true;
+            }
+            if rose && b + 8 < a {
+                fell = true;
+            }
+        }
+        assert!(rose && fell, "it rises then falls under the envelope");
     }
 
     #[test]
@@ -129,8 +178,13 @@ mod tests {
         assert_eq!(scaled(&click, 1.0), click, "the whole of them is as they were made");
         assert!(scaled(&click, 0.0).iter().all(|&s| s == 0), "none of them is still");
         let s = Strength { lightest: 0.15, strongest: 1.0 };
-        let peaks: Vec<i8> = [0.0, 0.5, 1.0].iter().map(|&position| *scaled(&click, share(&s, position)).iter().max().unwrap()).collect();
-        assert_eq!(peaks, [19, 49, 127], "the slider's ends and its middle");
+        let peaks: Vec<i8> = [0.0, 0.5, 1.0]
+            .iter()
+            .map(|&position| scaled(&click, share(&s, position)).iter().map(|&s| s.unsigned_abs()).max().unwrap() as i8)
+            .collect();
+        let full = click.iter().map(|&s| s.unsigned_abs()).max().unwrap() as i8;
+        assert_eq!(peaks[2], full, "the slider's top is the click as made");
+        assert!(peaks[0] < peaks[1] && peaks[1] < peaks[2], "the slider's ends and its middle: {peaks:?}");
         for (&was, &now) in click.iter().zip(&scaled(&click, 0.415)) {
             assert!(now.unsigned_abs() <= was.unsigned_abs() && (now == 0 || now.signum() == was.signum()), "{was} became {now}");
         }

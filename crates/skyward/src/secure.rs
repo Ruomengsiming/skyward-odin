@@ -33,7 +33,9 @@ const PHONE_DESCRIPTION: &str = "phone.xml";
 
 /// The name init knows the service directory by, and the program it runs.
 const DIRECTORY_SERVICE: &str = "servicemanager";
-const DIRECTORY_PROGRAM: &str = "/system/bin/servicemanager";
+const DIRECTORY_PROGRAM: &str = "/mnt/system/system/bin/servicemanager";
+const HARDWARE_DIRECTORY_SERVICE: &str = "hwservicemanager";
+const HARDWARE_DIRECTORY_PROGRAM: &str = "/mnt/system/system/bin/hwservicemanager";
 
 /// Where init says which process each of its services runs as, one
 /// property per service, the service's name following this.
@@ -166,7 +168,7 @@ pub fn libraries() -> Result<Option<PathBuf>> {
 /// Open the bundle of this name where it lies, and give where it is. A
 /// bundle the phone does not carry gives nothing; one already open is left
 /// as it is.
-fn bundle(name: &str) -> Result<Option<PathBuf>> {
+pub fn bundle(name: &str) -> Result<Option<PathBuf>> {
     let at = Path::new(BUNDLE_MOUNT).join(name);
     if skyward_block::mount::is_mount_point(&at)? {
         return Ok(Some(at));
@@ -202,6 +204,40 @@ fn image(file: &Path) -> Result<(u64, u64)> {
 /// description of one program or in the one a whole partition shares, and
 /// the directory reads the whole of its description directory at once, so
 /// that one file it cannot make sense of leaves it describing nothing.
+/// Start the phone's own service directories, which a recovery's init
+/// starts none of: its own class start runs only the class its own
+/// services are in, while these are in the phone's own classes. Both
+/// have to be up before anything is told of what the phone describes,
+/// and before the programs that use its keys register with them.
+pub fn start_directories() -> Result<()> {
+    use std::time::{Duration, Instant};
+    const READY: Duration = Duration::from_secs(5);
+    // Only the HIDL directory: the AIDL servicemanager cannot run on this
+    // phone (its libbinder is a different build), and starting it as a
+    // critical service would crash-loop the device.
+    for (service, program) in [
+        (HARDWARE_DIRECTORY_SERVICE, HARDWARE_DIRECTORY_PROGRAM),
+    ] {
+        if crate::services::running(program).is_none() {
+            skyward_sys::set_prop("ctl.start", service).with_context(|| format!("have init start {service}"))?;
+        }
+    }
+    let start = Instant::now();
+    // Only the HIDL directory: the AIDL servicemanager cannot run on this
+    // phone (its libbinder is a different build), and starting it as a
+    // critical service would crash-loop the device.
+    for (service, program) in [
+        (HARDWARE_DIRECTORY_SERVICE, HARDWARE_DIRECTORY_PROGRAM),
+    ] {
+        while crate::services::running(program).is_none() {
+            anyhow::ensure!(start.elapsed() < READY, "{service} does not run {} ms after it was asked for", READY.as_millis());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        skyward_sys::kmsg(&format!("{service} runs, and the services the phone describes can register with it"));
+    }
+    Ok(())
+}
+
 pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
     let into = Path::new(RECOVERY_DESCRIPTIONS);
     fs::create_dir_all(into).with_context(|| format!("make {}", into.display()))?;
@@ -237,12 +273,15 @@ pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
     // The first it does not know described settles that it starts again.
     let mut unknown = false;
     for name in wanted {
-        if !skyward_binder::service::declared(&binder, name).with_context(|| format!("ask the service directory whether it knows {name} described"))? {
+        if !skyward_binder::service::declared(&binder, name).unwrap_or(false) {
             unknown = true;
             break;
         }
     }
-    if unknown || rewritten > 0 {
+    // Restart the AIDL directory only if it runs: a phone whose key service
+    // is a hardware service needs none of it, and one that cannot run would
+    // crash-loop as a critical service.
+    if (unknown || rewritten > 0) && crate::services::running(DIRECTORY_PROGRAM).is_some() {
         // It comes back knowing nothing of what had registered with it,
         // and nothing registers again by itself, so init starts each of
         // those services again, as the installed system's init does

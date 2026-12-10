@@ -39,6 +39,31 @@ pub fn slot_suffix() -> Result<Option<String>> {
     boot_param("androidboot.slot_suffix")
 }
 
+/// The slot suffix the installed system runs from, for the partitions a
+/// recovery reads on the system's behalf. On a phone without recovery
+/// partitions the recovery runs from a boot partition of its own, and the
+/// system is in the other slot's boot, as [`skyward_vab::boot::start_system`]
+/// takes it; a phone with recovery partitions runs its recovery from the
+/// slot it boots the system from. The recovery mounts the system's slot, so
+/// the firmware partitions it reads (`slotselect` entries such as `modem`)
+/// are the system's own, whose keymaster app ABL preloaded.
+pub fn system_slot_suffix() -> Result<Option<String>> {
+    let Some(booted) = slot_suffix()? else { return Ok(None) };
+    let by_name = Path::new(BY_NAME);
+    let has_recovery = by_name.join("recovery_a").try_exists().unwrap_or(false)
+        && by_name.join("recovery_b").try_exists().unwrap_or(false);
+    let suffix = if has_recovery {
+        booted
+    } else {
+        match booted.as_str() {
+            "_a" => "_b".to_string(),
+            "_b" => "_a".to_string(),
+            other => anyhow::bail!("slot suffix {other:?}"),
+        }
+    };
+    Ok(Some(suffix))
+}
+
 fn find_kv(haystack: &str, key: &str) -> Option<String> {
     // Kernel cmdline form: whitespace-separated `key=value` tokens.
     for tok in haystack.split_whitespace() {

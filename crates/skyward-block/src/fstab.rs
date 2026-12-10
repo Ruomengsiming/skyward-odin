@@ -5,7 +5,12 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 /// Where the phone's own partitions keep the table.
-pub const FILES: [&str; 2] = ["/vendor/etc/fstab.qcom", "/odm/etc/fstab.qcom"];
+pub const FILES: [&str; 4] = [
+    "/vendor/etc/fstab.qcom",
+    "/odm/etc/fstab.qcom",
+    "/vendor/etc/fstab.default",
+    "/odm/etc/fstab.default",
+];
 
 /// One filesystem the phone knows about.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,13 +86,26 @@ fn names(entry: &Entry, name: &str) -> bool {
     Path::new(&entry.device).file_name().is_some_and(|n| n == name)
 }
 
-/// The partition an entry names, as it is reachable now: of the booted
-/// slot, where the phone keeps one of it per slot. A phone's table points
-/// at its storage controller by a path a recovery need not have.
+/// The partition an entry names, as it is reachable now: of the slot the
+/// installed system runs from, where the phone keeps one of it per slot. A
+/// phone's table points at its storage controller by a path a recovery need
+/// not have.
 pub fn device(entry: &Entry) -> Result<String> {
-    let path = match entry.extras.iter().any(|e| e == "slotselect") {
-        true => format!("{}{}", entry.device, crate::slot_suffix()?.with_context(|| format!("{} is of a slot, and the phone has none", entry.device))?),
-        false => entry.device.clone(),
+    let suffix = if entry.extras.iter().any(|e| e == "slotselect") {
+        Some(crate::system_slot_suffix()?.with_context(|| format!("{} is of a slot, and the phone has none", entry.device))?)
+    } else {
+        None
+    };
+    device_at(entry, suffix.as_deref())
+}
+
+/// The partition an entry names, with the slot `suffix` of it, where the
+/// entry names one of each slot and `suffix` is given; the entry's own
+/// device otherwise.
+fn device_at(entry: &Entry, suffix: Option<&str>) -> Result<String> {
+    let path = match suffix {
+        Some(s) => format!("{}{}", entry.device, s),
+        None => entry.device.clone(),
     };
     if Path::new(&path).exists() {
         return Ok(path);
@@ -98,6 +116,42 @@ pub fn device(entry: &Entry) -> Result<String> {
         return Ok(by_name.to_string_lossy().into_owned());
     }
     anyhow::bail!("neither {path} nor {} is here", by_name.display())
+}
+
+/// Mount every partition the phone's own table names with `slotselect`
+/// that is a raw partition (not a logical one of the dynamic partitions)
+/// from the slot the installed system runs from, where init mounted it
+/// from the slot the recovery boots. A recovery that runs from a boot
+/// partition of its own boots the other slot's, and the firmware the
+/// phone's drivers and the secure world's app loader read is the system's:
+/// on a phone without recovery partitions the system's firmware is the
+/// other slot's, and what the installed system made of its keys was made
+/// with its own firmware's keymaster app.
+pub fn mount_system_slotselect() -> Result<()> {
+    let Some(booted) = crate::slot_suffix()? else { return Ok(()) };
+    let Some(system) = crate::system_slot_suffix()? else { return Ok(()) };
+    if booted == system {
+        return Ok(());
+    }
+    for entry in table()?.into_iter().filter(|e| {
+        e.extras.iter().any(|x| x == "slotselect") && !e.extras.iter().any(|x| x == "logical")
+    }) {
+        let at = PathBuf::from(&entry.mount_point);
+        if !crate::mount::is_mount_point(&at)? {
+            continue;
+        }
+        // Take down the booted slot's mount wherever it is, so its firmware
+        // is not what the drivers or the secure world's app loader load,
+        // and mount the system slot's where the phone's own table does.
+        let booted_device = PathBuf::from(device_at(&entry, Some(&booted))?);
+        for point in crate::mount::points_of(crate::devnum(&booted_device)?)? {
+            crate::mount::umount_detach(&point).with_context(|| format!("take down {}", point.display()))?;
+        }
+        let system_device = device_at(&entry, Some(&system))?;
+        std::fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
+        crate::mount::mount(Path::new(&system_device), &at, &entry.filesystem, &entry.options)?;
+    }
+    Ok(())
 }
 
 /// Mount the partition `name` where and as the phone's own table mounts

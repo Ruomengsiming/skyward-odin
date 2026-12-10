@@ -43,6 +43,7 @@ mod frame;
 mod input;
 mod install;
 mod keys;
+mod magisk;
 mod manager;
 mod mount;
 mod nav;
@@ -67,6 +68,7 @@ pub use entry::*;
 pub use filesystem::*;
 pub use frame::*;
 pub use install::*;
+pub use magisk::*;
 pub use manager::*;
 pub use mount::*;
 pub use prefs::*;
@@ -153,6 +155,9 @@ pub enum Screen {
     License,
     /// The interface typeface and the terms it is used under.
     FontLicense,
+    /// Magisk's build and modules under /data/adb, and whether its
+    /// channel has a newer build.
+    Magisk,
     /// Which slot the phone starts from next.
     Slot,
     /// The installed system and the one Skyward installed beside it: which
@@ -292,6 +297,16 @@ pub enum Action {
     ExportLogs,
     /// Pick this slot to start next; a swipe then switches to it.
     PickSlot(Slot),
+    /// Turn the Magisk module at this place in the list on or off.
+    MagiskEnabled { index: usize, enabled: bool },
+    /// Ask Magisk to remove the module at this place in the list at its
+    /// next start.
+    MagiskRemove(usize),
+    /// Patch the system slot's boot with Magisk in one step, on the
+    /// channel this names.
+    InstallMagisk(MagiskChannel),
+    /// Ask Magisk's channel for the newest stable build.
+    CheckMagisk,
     /// Pick this system to start next; a swipe then switches to it.
     PickSystem(Who),
     /// Give the root of the system being installed the size at this place
@@ -550,7 +565,7 @@ pub enum Effect {
     /// Save the logs chosen, the recovery's own and the kernel's, into a
     /// folder of their own in internal storage or the temporary folder,
     /// saying where with [`App::report`].
-    ExportLogs { recovery: bool, kernel: bool, storage: bool },
+    ExportLogs { recovery: bool, kernel: bool, logcat: bool, storage: bool },
     /// Back up the parts ticked, by their place in [`BACKUP_PARTS`], into
     /// a folder of their own in `place`, telling how it goes with
     /// [`App::backup_started`], [`App::backup_plan`], [`App::backup_at`]
@@ -585,6 +600,22 @@ pub enum Effect {
     /// Ask GitHub for Skyward's newest release, telling what it answered
     /// with [`App::skyward_checked`].
     CheckSkyward,
+    /// Read Magisk's build and modules under /data/adb, telling them with
+    /// [`App::magisk_read`].
+    ReadMagisk,
+    /// Ask Magisk's channel for a newer build, telling what it answered
+    /// with [`App::magisk_checked`].
+    CheckMagisk,
+    /// Turn the Magisk module `id` on or off for the system's next start,
+    /// telling how it went with [`App::magisk_changed`].
+    MagiskEnabled { id: String, enabled: bool },
+    /// Ask Magisk to remove the module `id` at its next start, telling how
+    /// it went with [`App::magisk_changed`].
+    MagiskRemove(String),
+    /// Patch the system slot's boot with the Magisk tools the recovery
+    /// carries for `channel` and write it back, telling how it went with
+    /// [`App::magisk_installed`].
+    InstallMagisk(MagiskChannel),
     /// Download `build` and write it into the recovery partitions, telling
     /// how it goes with [`App::skyward_progress`] and
     /// [`App::skyward_ended`].

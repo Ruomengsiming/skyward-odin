@@ -133,6 +133,13 @@ impl<'a> KeyMint<'a> {
         Ok(KeyMint { device })
     }
 
+    /// The key service the directory has already handed over, for a caller
+    /// that looks the newer and the older kind up together and takes the
+    /// first the phone describes.
+    pub fn from_device(device: Handle<'a>) -> KeyMint<'a> {
+        KeyMint { device }
+    }
+
     pub fn hardware(&self) -> Result<Hardware> {
         let reply = self.device.transact(GET_HARDWARE_INFO, &Parcel::call(DEVICE)).context("ask the key service about itself")?;
         let mut read = reply.read();

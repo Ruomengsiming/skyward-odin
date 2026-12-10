@@ -13,7 +13,9 @@ const KEY_BLOB: i64 = 0;
 
 /// The handle the secure world knows the key named `alias` by. The
 /// database is opened as it lies, without being written to or waiting on
-/// anyone, since the phone it belongs to is not running.
+/// anyone, since the phone it belongs to is not running. What it holds is
+/// wrapped in keystore2's own record wrapper; the secure world is handed
+/// the record bare, or it answers INVALID_KEY_BLOB.
 pub fn key_blob(database: &Path, alias: &str) -> Result<Vec<u8>> {
     let at = format!("file:{}?immutable=1", database.display());
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
@@ -29,5 +31,6 @@ pub fn key_blob(database: &Path, alias: &str) -> Result<Vec<u8>> {
         .next()
         .with_context(|| format!("read what {} says about {alias}", database.display()))?
         .with_context(|| format!("{} holds no key named {alias}", database.display()))?;
-    row.get(0).with_context(|| format!("read the key named {alias}"))
+    let stored: Vec<u8> = row.get(0).with_context(|| format!("read the key named {alias}"))?;
+    Ok(crate::keystore::strip_km_prefix(&stored))
 }

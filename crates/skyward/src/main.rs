@@ -1,10 +1,12 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use skyward_config::{ramdisk, DeviceConfig};
 #[cfg(target_os = "android")]
 use skyward_programs::secure::Started;
 use skyward_sys::{bcb, Power};
 use skyward_vab::SnapshotState;
+#[cfg(target_os = "android")]
+use std::fs;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "android")]
@@ -19,6 +21,7 @@ mod haptics;
 mod input;
 #[cfg(target_os = "android")]
 mod keys;
+mod magisk;
 #[cfg(target_os = "android")]
 mod merge;
 #[cfg(target_os = "android")]
@@ -64,8 +67,18 @@ enum Cmd {
         config: String,
     },
     /// Print the suffix of the slot the phone runs from and, where the
-    /// phone's boot control runs, what it holds of each slot.
-    Slot,
+    /// phone's boot control runs, what it holds of each slot; or switch
+    /// to the slot named, so that the phone boots the other one next.
+    Slot {
+        /// The slot to start next, a or b; with none, only print.
+        slot: Option<String>,
+    },
+    /// Stay resident with the boot control open and switch to the
+    /// recovery slot the instant sys.powerctl asks for a reboot to
+    /// recovery: a watcher that opens the HAL after the property is set
+    /// finds it already torn down with the reboot.
+    #[cfg(target_os = "android")]
+    SlotWatch,
     /// List modules in dependency load order from a source directory.
     Modules {
         #[arg(long, default_value = "/vendor/lib/modules")]
@@ -78,6 +91,50 @@ enum Cmd {
         config: String,
         names: Vec<String>,
     },
+    /// Show the Magisk build the system carries and its modules; with a
+    /// module name, turn it on or off, or ask Magisk to remove it.
+    Magisk {
+        /// The module to change, by the name of its folder.
+        #[arg(long)]
+        module: Option<String>,
+        /// Let Magisk load the module at its next start.
+        #[arg(long, conflicts_with_all = ["disable", "remove"])]
+        enable: bool,
+        /// Keep Magisk from loading the module at its next start.
+        #[arg(long, conflicts_with_all = ["enable", "remove"])]
+        disable: bool,
+        /// Ask Magisk to take the module away at its next start.
+        #[arg(long, conflicts_with_all = ["enable", "disable"])]
+        remove: bool,
+        /// Ask Magisk's channel whether a newer build exists.
+        #[arg(long)]
+        check: bool,
+        /// Patch the system slot's boot with the stable Magisk tools the
+        /// recovery carries and write it back: the one-click install.
+        #[arg(long, conflicts_with = "install_alpha")]
+        install: bool,
+        /// The same with the alpha Magisk tools instead.
+        #[arg(long)]
+        install_alpha: bool,
+    },
+    /// Bring the WLAN up, join a saved network if one is in range, and
+    /// print how it stands: a check that the driver and auto-join work.
+    #[cfg(target_os = "android")]
+    Wlan {
+        /// How long to wait for a join, in seconds.
+        #[arg(long, default_value = "45")]
+        wait: u64,
+        /// Leave the WLAN up when done instead of taking it down.
+        #[arg(long)]
+        keep: bool,
+        /// Join this SSID with the password saved for it, probing it as
+        /// hidden when the scan does not show it.
+        #[arg(long)]
+        ssid: Option<String>,
+    },
+    /// Dump what the phone's programs logged, as the log page exports it.
+    #[cfg(target_os = "android")]
+    Logcat,
     /// Run as the recovery service (what init starts as /system/bin/recovery).
     Recovery,
     /// Reboot through init: system, recovery, fastboot, bootloader, edl, or
@@ -182,6 +239,48 @@ enum Cmd {
         #[arg(long)]
         alias: Option<String>,
     },
+    /// Report what the phone's older key service says of the key directory
+    /// Android wrote, and whether it will unwrap the key it holds: the
+    /// characteristics say whether the key is recognised, which is where
+    /// the newer path's refusal to open the data partition comes from.
+    #[cfg(target_os = "android")]
+    Kmhidl {
+        #[arg(long, default_value = "/metadata/vold/metadata_encryption/key")]
+        key: PathBuf,
+        /// Hand the record to the key service exactly as the partition
+        /// holds it, without taking the wrapper off first, which says
+        /// whether the wrapper is the service's to take off or this
+        /// program's.
+        #[arg(long)]
+        raw: bool,
+        /// Say nothing to the secure world about the early boot or the lock
+        /// state before asking for the record, which says whether those two
+        /// calls are what the record then refuses to be read under.
+        #[arg(long)]
+        no_tell: bool,
+        /// Hand the service a record of nothing in particular, which says
+        /// whether its refusal is about this record's contents at all or
+        /// about something the service checks before it looks at them.
+        #[arg(long)]
+        junk: bool,
+        /// Open a decryption with no settings of its own, which says whether
+        /// a refusal comes from the settings this program sends or from the
+        /// key itself.
+        #[arg(long)]
+        noparams: bool,
+    },
+    /// Make a key with the secure world and read it back, which says
+    /// whether the path to that world is open at all: a key made now owes
+    /// nothing to any key the phone already holds, so whether it can be
+    /// made and then used says where the trouble with the phone's own key
+    /// lies.
+    #[cfg(target_os = "android")]
+    Kmgen {
+        /// What the key is bound to, which the secure world has to be
+        /// given again for any key it will use.
+        #[arg(long, default_value = "skyward-recovery")]
+        app: String,
+    },
     /// Say what the phone's credential service answers, which takes no
     /// credential and changes nothing.
     #[cfg(target_os = "android")]
@@ -225,20 +324,24 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
-    // init starts the recovery service by path with no arguments.
+    // init starts the recovery service by path with no arguments; a command
+    // passed as an argument, or linked under another name, runs that command
+    // instead, so that the service is not started a second time over it.
     let started_as = std::env::args_os().next().unwrap_or_default();
     let name = Path::new(&started_as).file_name().unwrap_or_default();
-    if name == "recovery" {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if name == "recovery" && args.is_empty() {
         return recovery();
     }
     // Install scripts run the commands linked to this binary by their names.
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let Some(code) = skyward_install::commands::run(name, &args) {
         std::process::exit(code);
     }
     match Cli::parse().cmd {
         Cmd::Info { config } => info(&config),
-        Cmd::Slot => slot(),
+        Cmd::Slot { slot: which } => slot(which.as_deref()),
+        #[cfg(target_os = "android")]
+        Cmd::SlotWatch => slot_watch(),
         Cmd::Modules { source } => modules(&source),
         Cmd::Load { config, names } => {
             let cfg = DeviceConfig::load(&config)?;
@@ -248,9 +351,25 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Magisk { module, enable, disable, remove, check, install, install_alpha } => {
+            magisk_cmd(module.as_deref(), enable, disable, remove, check, install, install_alpha)
+        }
+        #[cfg(target_os = "android")]
+        Cmd::Wlan { wait, keep, ssid } => wlan_cmd(wait, keep, ssid.as_deref()),
+        #[cfg(target_os = "android")]
+        Cmd::Logcat => {
+            let bytes = ui::logcat_dump()?;
+            print!("{}", String::from_utf8_lossy(&bytes));
+            Ok(())
+        }
         Cmd::Recovery => recovery(),
         Cmd::Reboot { target } => {
             let p = Power::parse(&target).ok_or_else(|| anyhow!("unknown target {target:?}"))?;
+            if p == Power::System {
+                // On a phone without a recovery partition the system is in
+                // the other slot's boot; a plain reboot would come back here.
+                skyward_vab::boot::start_system().context("switch to the system's slot")?;
+            }
             skyward_sys::power(p)
         }
         Cmd::Bcb => {
@@ -374,6 +493,242 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(target_os = "android")]
+        Cmd::Kmhidl { key, raw, no_tell, junk, noparams } => {
+            let (binder, hardware) = (skyward_binder::driver::Binder::open()?, skyward_binder::driver::Binder::hardware()?);
+            // Which kind the phone describes, so it is clear which path the
+            // data partition takes: the newer kind, where one is described,
+            // or the older kind through the hardware services.
+            let described = match skyward_binder::service::declared(&binder, skyward_crypto::keymint::SERVICE) {
+                Ok(true) => "described",
+                Ok(false) => "not described",
+                Err(why) => {
+                    println!("could not ask about the newer key service: {why:#}");
+                    "unknown"
+                }
+            };
+            println!("the newer key service is {described}");
+            let service = skyward_crypto::keymaster_hidl::KeymasterHidl::open(&hardware)?;
+            // TEMP: tell the secure world the device is unlocked and the
+            // early boot is over, which the recovery otherwise never does.
+            // The unlock is asked for first and with either reading of
+            // "password only", because saying the early boot is over first
+            // has been tried and is not what settles it. `no_tell` leaves
+            // the secure world exactly as the recovery found it, which says
+            // whether these calls are what the record then refuses under.
+            if !no_tell {
+                let mut unlocked = false;
+                for password_only in [false, true] {
+                    match service.device_locked(password_only) {
+                        Ok(()) => {
+                            println!("the secure world was told the device is unlocked (password only: {password_only})");
+                            unlocked = true;
+                            break;
+                        }
+                        Err(e) => println!("the secure world refused the unlock with password only {password_only}: {e:#}"),
+                    }
+                }
+                if !unlocked {
+                    println!("the device stays locked as far as the secure world is concerned");
+                }
+                match service.early_boot_ended() {
+                    Ok(()) => println!("the secure world was told the early boot is over"),
+                    Err(e) => println!("could not tell the secure world the early boot is over: {e:#}"),
+                }
+                match service.configure() {
+                    Ok(()) => println!("the secure world was told which build is running"),
+                    Err(e) => println!("the secure world would not take the build: {e:#}"),
+                }
+                // Nothing else is said to the secure world here. The phone's
+                // own keystore2 does not share its HMAC with the key service
+                // either, and doing so from here changed a refusal from
+                // INCOMPATIBLE_BLOCK_MODE into INVALID_KEY_BLOB, so the call
+                // surface is kept to what the phone actually uses: the early
+                // boot, and then the key operations themselves.
+            } else {
+                println!("nothing was said to the secure world about the early boot or the lock state");
+            }
+            // A call the service always answers, so it says whether a call
+            // goes through at all before the harder ones are read.
+            match service.hardware_info() {
+                Ok((error, answer)) => println!("it answers for itself with code {error}: {answer:02x?}"),
+                Err(e) => println!("it will not answer for itself: {e:#}"),
+            }
+            let stored = skyward_crypto::keystore::StoredKey::load(&key)?;
+            let binding = stored.binding();
+            // What is handed to the key service: the record as the
+            // partition holds it when `raw` says so, and otherwise the
+            // record with the wrapper taken off, as the phone's own
+            // services take it off before they ask for it.
+            let record = if junk {
+                vec![0xAAu8; 216]
+            } else if raw {
+                let path = if key.is_dir() {
+                    key.join("keymaster_key_blob")
+                } else {
+                    key.clone()
+                };
+                fs::read(&path).with_context(|| format!("read {}", path.display()))?
+            } else {
+                stored.key_blob().context("this key is wrapped by a secret")?.to_vec()
+            };
+            println!("the key is bound to {} bytes: {binding:02x?}", binding.len());
+            println!("its record is {} bytes", record.len());
+            if noparams {
+                match service.usable_plain(&record) {
+                    Ok(()) => println!("the secure world will use the record with no settings at all"),
+                    Err(e) => println!("with no settings at all the record is refused: {e:#}"),
+                }
+            }
+            // Whether the key is one the service knows by what it is bound
+            // to, or one bound to nothing at all: a record with no
+            // application id of its own is refused for being given one, so
+            // both are asked for, and the one the service accepts is the
+            // one the phone actually uses.
+            // Which of the two the service is told — the client id and the
+            // application data — the record was made with: a record with
+            // neither must be given neither, and one made with either must
+            // be given it in the slot it was made for, or the service
+            // counts the one given as a mismatch it will not load past.
+            let asked = [
+                ("client id bound", binding.as_slice(), &[][..]),
+                ("application data bound", &[][..], binding.as_slice()),
+                ("both bound", binding.as_slice(), binding.as_slice()),
+                ("neither bound", &[][..], &[][..]),
+            ];
+            let mut known: Option<(&str, &[u8], &[u8])> = None;
+            for (said, client_id, app_data) in asked {
+                if known.is_some() {
+                    break;
+                }
+                println!("asking with the {said}:");
+                match service.authorizations_parts(&record, client_id, app_data) {
+                    Ok(tags) => {
+                        for (tag, value) in &tags {
+                            match value {
+                                skyward_crypto::keymaster_hidl::TagValue::Number(n) => println!("  tag {tag} = {n} ({n:#x})"),
+                                skyward_crypto::keymaster_hidl::TagValue::Bytes(bytes) => {
+                                    println!("  tag {tag} = {} bytes", bytes.len());
+                                    if *tag == skyward_crypto::keymaster_hidl::TAG_APPLICATION_ID {
+                                        println!("    application id {bytes:02x?}");
+                                    }
+                                }
+                            }
+                        }
+                        println!("the key service knows the key with the {said}");
+                        known = Some((said, client_id, app_data));
+                    }
+                    Err(e) => println!("the key service does not know it with the {said}: {e:#}"),
+                }
+            }
+            // What the key is bound to is one thing the service is told,
+            // and what a decryption is opened with is another: a record
+            // with no application id of its own must be opened without
+            // one, or the service counts the one given as a mismatch.
+            let mut opened = false;
+            for (said, client_id, app_data) in asked {
+                if opened {
+                    break;
+                }
+                match service.usable(&record, client_id, app_data) {
+                    Ok(()) => {
+                        println!("the key service will unwrap it and use it with the {said}");
+                        opened = true;
+                        match service.upgrade(&record, client_id, &[0; 12]) {
+                            Ok(renewed) => println!("it renewed the key for the firmware running now: {} bytes", renewed.len()),
+                            Err(e) => println!("it will not renew the key: {e:#}"),
+                        }
+                    }
+                    Err(e) => println!("the key service will not use it with the {said}: {e:#}"),
+                }
+            }
+            if !opened {
+                // A key made for an older build of the firmware is renewed
+                // for the one running now, which is the way the phone fixes
+                // exactly that; tried anyway, as it takes no decryption.
+                match service.upgrade(&record, &binding, &[0; 12]) {
+                    Ok(renewed) => {
+                        println!("it renewed the key for the firmware running now: {} bytes", renewed.len());
+                        // TEMP: keep the renewed record, to write back over
+                        // the one on the partition the way the phone does.
+                        let _ = std::fs::write("/skyward/run/upgraded.bin", &renewed);
+                        // What the renewed key is worth: whether it now opens
+                        // a decryption at all, which the unrenewed one would not.
+                        match service.usable(&renewed, &binding, &[]) {
+                            Ok(()) => println!("the renewed key opens a decryption"),
+                            Err(e) => println!("the renewed key will not open a decryption: {e:#}"),
+                        }
+                    }
+                    Err(e) => println!("it will not renew the key: {e:#}"),
+                }
+            }
+            Ok(())
+        }
+        #[cfg(target_os = "android")]
+        Cmd::Kmgen { app } => {
+            let (_binder, hardware) = (skyward_binder::driver::Binder::open()?, skyward_binder::driver::Binder::hardware()?);
+            let service = skyward_crypto::keymaster_hidl::KeymasterHidl::open(&hardware)?;
+            // What the secure world has to be told before a key made while
+            // the phone was unlocked will be used at all.
+            match service.early_boot_ended() {
+                Ok(()) => println!("the secure world was told the early boot is over"),
+                Err(e) => println!("could not tell the secure world the early boot is over: {e:#}"),
+            }
+            match service.device_locked(false) {
+                Ok(()) => println!("the secure world was told the device is unlocked"),
+                Err(e) => println!("could not tell the secure world the device is unlocked: {e:#}"),
+            }
+            let app_id = app.as_bytes();
+            let made = match service.generate(app_id) {
+                Ok(blob) => {
+                    println!("the secure world made a key of {} bytes", blob.len());
+                    blob
+                }
+                Err(e) => {
+                    println!("the secure world will not make a key: {e:#}");
+                    return Ok(());
+                }
+            };
+            // What it says of that key, and whether it will use it: both ask
+            // about a key it has just made, so neither can fail for want of
+            // a key the phone already held.
+            match service.characteristics_raw(&made, app_id) {
+                Ok(raw) => println!("it answers for the new key with {} bytes", raw.len()),
+                Err(e) => println!("it will not answer for the new key: {e:#}"),
+            }
+            match service.authorizations(&made, app_id) {
+                Ok(tags) => {
+                    println!("the new key's settings:");
+                    for (tag, value) in &tags {
+                        match value {
+                            skyward_crypto::keymaster_hidl::TagValue::Number(n) => println!("  tag {tag} = {n} ({n:#x})"),
+                            skyward_crypto::keymaster_hidl::TagValue::Bytes(bytes) => println!("  tag {tag} = {} bytes", bytes.len()),
+                        }
+                    }
+                }
+                Err(e) => println!("it will not say what the new key is for: {e:#}"),
+            }
+            match service.usable(&made, app_id, &[]) {
+                Ok(()) => println!("the secure world will use the new key"),
+                Err(e) => println!("the secure world will not use the new key: {e:#}"),
+            }
+            // A whole decryption opened and closed on the new key, which is
+            // how the data partition's record is read: the body offered here
+            // is not the right one, so the service is expected to refuse it
+            // at the close. What is read is whether it refuses for the body
+            // or for the note that rides along with update and finish — the
+            // same note the call that tells the device unlocked sends.
+            let body = [0u8; 32];
+            match service.gcm_decrypt(&made, app_id, &[0u8; 12], &body, None) {
+                Ok(plain) => println!("it decrypted {} bytes out of the new key", plain.len()),
+                Err(e) => println!("it will not decrypt with the new key: {e:#}"),
+            }
+            match service.delete_key(&made) {
+                Ok(()) => println!("the new key is dropped"),
+                Err(e) => println!("the new key is not dropped: {e:#}"),
+            }
+            Ok(())
+        }
+        #[cfg(target_os = "android")]
         Cmd::Gatekeeper => {
             let (binder, hardware) = (skyward_binder::driver::Binder::open()?, skyward_binder::driver::Binder::hardware()?);
             let gatekeeper = skyward_crypto::gatekeeper::Gatekeeper::open(&binder, &hardware)?;
@@ -409,11 +764,11 @@ fn main() -> Result<()> {
         #[cfg(target_os = "android")]
         Cmd::Data { credential, close: false } => {
             use skyward_crypto::data;
-            let binder = skyward_binder::driver::Binder::open()?;
+            let (binder, hardware) = (skyward_binder::driver::Binder::open()?, skyward_binder::driver::Binder::hardware()?);
             // A partition the phone's table has encrypted in no way opens
             // with no key service.
             let service = match data::keyed()? {
-                true => Some(skyward_crypto::keymint::KeyMint::open(&binder)?),
+                true => Some(skyward_crypto::keyservice::KeyService::open(&binder, &hardware)?),
                 false => None,
             };
             let opening = data::open_without_credential(service.as_ref())?;
@@ -462,6 +817,20 @@ fn main() -> Result<()> {
 
 fn booted_slot() -> Result<skyward_vab::Slot> {
     skyward_vab::current_slot()?.context("not an A/B device")
+}
+
+/// The slot holding the installed system, whose partitions the phone's own
+/// programs run from. On a phone without recovery partitions the recovery
+/// runs from a boot partition of its own, and the system is in the other
+/// slot's boot, as [`skyward_vab::boot::start_system`] takes it: where the
+/// boot control cannot say which slot starts next, the recovery's own slot
+/// is the one running. What the installed system made of its keys it made
+/// with its own vendor, so that is the vendor the key service runs from.
+/// A phone with recovery partitions runs its recovery from the slot it
+/// boots the system from, which is the slot that is booted.
+fn system_slot() -> Result<skyward_vab::Slot> {
+    let suffix = skyward_block::system_slot_suffix()?.context("not an A/B device")?;
+    skyward_vab::Slot::from_suffix(&suffix).with_context(|| format!("slot suffix {suffix:?}"))
 }
 
 fn lp(super_dev: &Path, slot: Option<u32>) -> Result<()> {
@@ -558,9 +927,17 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     for path in load_modules(cfg, &cfg.modules.load)? {
         skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
     }
+    setup_binder()?;
     if !cfg.owners.is_empty() {
         let handed = hand_over(&cfg.owners)?;
         skyward_sys::kmsg(&format!("{handed} of the phone's own files handed to the accounts its init gives them"))?;
+    }
+    // libxml2 on the installed system needs libandroidicu from the i18n
+    // bundle; without it qseecomd (and so keymasterd) cannot link.
+    match secure::bundle("com.android.i18n") {
+        Ok(Some(at)) => skyward_sys::kmsg(&format!("the i18n bundle is at {}", at.display()))?,
+        Ok(None) => skyward_sys::kmsg("the phone carries no i18n bundle")?,
+        Err(e) => skyward_sys::kmsg(&format!("the i18n bundle did not open: {e:#}"))?,
     }
     // The programs that use the phone's keys are linked against libraries
     // the recovery's own folder does not hold, so these are in place before
@@ -602,6 +979,7 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     // own is.
     let mut told = registering.clone();
     told.extend(described.into_iter().filter(|name| !registering.contains(name)));
+    secure::start_directories()?;
     if !told.is_empty() {
         secure::publish_descriptions(&told)?;
         skyward_sys::kmsg(&format!("the service directory is told of {} of the phone's own services", told.len()))?;
@@ -609,6 +987,14 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     let libraries = secure::libraries()?;
     if let Some(dir) = &libraries {
         skyward_sys::kmsg(&format!("the phone's own libraries are at {}", dir.display()))?;
+    }
+    // A recovery that runs from a boot partition of its own boots the other
+    // slot's, and init mounted the slotselect partitions from it. The
+    // system's firmware is the system slot's, whose keymaster app the
+    // secure world's loader is to use, so the mounts are made from it
+    // before the phone's own programs (the keymaster among them) start.
+    if let Err(e) = skyward_block::fstab::mount_system_slotselect() {
+        skyward_sys::kmsg(&format!("the system slot's firmware mounts did not all come up: {e:#}"))?;
     }
     services::start(&services, libraries.as_deref())?;
     let steps = found.context("make out from the phone's partitions how its keys are used")?;
@@ -681,11 +1067,62 @@ fn start_logd(logd: &skyward_config::Logd) -> Result<()> {
 /// partitions were built against no bundle of libraries that the recovery
 /// carries, nothing else puts them within reach.
 #[cfg(target_os = "android")]
-fn place_libraries(libraries: &skyward_config::Libraries) -> Result<()> {
-    for library in &libraries.paths {
-        services::place(Path::new(library), Path::new(RECOVERY_LIBRARIES))?;
+/// Mount the binder filesystem and point the nodes the phone's own
+/// programs open at it: a recovery uses none of binder itself and leaves
+/// none of its nodes in place, while the secure world's services
+/// register with the service directory over `/dev/binder` and reach the
+/// hardware over `/dev/hwbinder`.
+#[cfg(target_os = "android")]
+fn setup_binder() -> Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::fs::symlink;
+    const BINDERFS: &str = "/dev/binderfs";
+    let root = Path::new(BINDERFS);
+    if !root.join("binder").exists() {
+        std::fs::create_dir_all(root).with_context(|| format!("make {BINDERFS}"))?;
+        let (source, target, fs) = (CString::new("binder")?, CString::new(BINDERFS)?, CString::new("binder")?);
+        if unsafe { libc::mount(source.as_ptr(), target.as_ptr(), fs.as_ptr(), 0, std::ptr::null()) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EBUSY) {
+                return Err(e).with_context(|| format!("mount binder at {BINDERFS}"));
+            }
+        }
     }
-    skyward_sys::kmsg(&format!("{} of the phone's own libraries put beside the recovery's", libraries.paths.len()))
+    let mut made = 0;
+    for name in ["binder", "hwbinder", "vndbinder"] {
+        let to = root.join(name);
+        let link = Path::new("/dev").join(name);
+        if !link.exists() && to.exists() {
+            symlink(&to, &link).with_context(|| format!("point {} at {}", link.display(), to.display()))?;
+            made += 1;
+        }
+        // The system's own init opens the binder to every program; a
+        // recovery's, which uses none of it, leaves it root's alone, and
+        // the directory and the services that register with it run as the
+        // users their init scripts name.
+        if to.exists() {
+            std::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o666))
+                .with_context(|| format!("open {} to every program", to.display()))?;
+        }
+    }
+    skyward_sys::kmsg(&format!("the secure world's binder is at {BINDERFS}, with {made} nodes pointed at it"))
+}
+
+fn place_libraries(libraries: &skyward_config::Libraries) -> Result<()> {
+    // Only what the recovery's own folder lacks is put there. What the
+    // recovery runs itself, adbd and its logd among them, is linked
+    // against the copy its own build carries, and putting the installed
+    // system's over it is what takes the port away from adbd.
+    let mut placed = 0;
+    for library in &libraries.paths {
+        let name = Path::new(library).file_name().context("a library names no file")?;
+        if Path::new(RECOVERY_LIBRARIES).join(name).exists() {
+            continue;
+        }
+        services::place(Path::new(library), Path::new(RECOVERY_LIBRARIES))?;
+        placed += 1;
+    }
+    skyward_sys::kmsg(&format!("{placed} of the phone's own libraries put beside the recovery's, where the recovery lacked them"))
 }
 
 /// Have the parts of the secure world that keep keys agree on the key they
@@ -725,6 +1162,19 @@ const FIRMWARE_SHOWN: &str = "/firmware";
 /// world's apps look for theirs, and show it where the recovery's ueventd
 /// looks for the rest. Both stay when the recovery service starts again.
 #[cfg(target_os = "android")]
+/// Whether the port is offering adb, which its rules set once adbd has
+/// written the descriptors the function is made of. File transfer joining
+/// later makes it mtp,adb, which offers adb as well.
+#[cfg(target_os = "android")]
+fn usb_ready(until: std::time::Duration) -> bool {
+    let ready = || matches!(skyward_sys::prop("sys.usb.state").as_deref(), Some("adb") | Some("mtp,adb"));
+    let start = std::time::Instant::now();
+    while !ready() && start.elapsed() < until {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    ready()
+}
+
 fn mount_firmware(partition: &str) -> Result<()> {
     let shown = Path::new(FIRMWARE_SHOWN);
     if skyward_block::mount::is_mount_point(shown)? {
@@ -742,20 +1192,44 @@ fn mount_firmware(partition: &str) -> Result<()> {
 /// values; the secure world then sees keys the installed system made as
 /// made under a build it does not know, and refuses them. The recovery's
 /// property files leave these out so that they can be set here instead.
+///
+/// The patch levels are set to [`RECOVERY_PATCH`] rather than to the
+/// installed system's. The secure world renews a key only when the numbers
+/// it is told differ from the ones the key carries; being told the system's
+/// own numbers leaves the key as the system made it, and the recovery's
+/// secure world then cannot verify the system's signature over it — it
+/// answers `INVALID_KEY_BLOB` where the phone's own recovery answers
+/// `KEY_REQUIRES_UPGRADE` and renews. The recovery carries no patch level
+/// of its own, and reports none, which is what makes it renew. The two
+/// properties also have to exist at all: the key service waits for them
+/// before it registers, so leaving them unset keeps it from coming up.
 #[cfg(target_os = "android")]
-const BUILD_VERSION: [&str; 3] = ["ro.build.version.release", "ro.build.version.security_patch", "ro.vendor.build.security_patch"];
+const BUILD_VERSION: [&str; 4] = ["ro.build.version.release", "ro.build.version.sdk", "ro.build.version.security_patch", "ro.vendor.build.security_patch"];
 
-/// Set each of [`BUILD_VERSION`] to the installed system's value. An earlier
-/// run of the recovery service may have set it already, and init sets such
+/// The patch level the recovery reports: no real one. Any level past the
+/// installed system's makes the secure world renew the keys that system
+/// made, and a date far enough out is one no system will have reached.
+#[cfg(target_os = "android")]
+const RECOVERY_PATCH: &str = "2099-12-31";
+
+/// Set each of [`BUILD_VERSION`] to the installed system's value, except the
+/// patch levels, which are set to [`RECOVERY_PATCH`]. An earlier run of the
+/// recovery service may have set it already, and init sets such
 /// a property only once.
 #[cfg(target_os = "android")]
 fn adopt_installed_version(props: &std::collections::HashMap<String, String>) -> Result<()> {
     for name in BUILD_VERSION {
-        let value = props.get(name).with_context(|| format!("the installed system says no {name}"))?;
-        if skyward_sys::prop(name).as_ref() != Some(value) {
-            skyward_sys::set_prop(name, value)?;
+        let value = if name.ends_with("security_patch") {
+            RECOVERY_PATCH.to_string()
+        } else {
+            props.get(name)
+                .with_context(|| format!("the installed system says no {name}"))?
+                .clone()
+        };
+        if skyward_sys::prop(name).as_ref() != Some(&value) {
+            skyward_sys::set_prop(name, &value)?;
         }
-        skyward_sys::kmsg(&format!("{name} is the installed system's {value}"))?;
+        skyward_sys::kmsg(&format!("{name} is {value}"))?;
     }
     Ok(())
 }
@@ -779,10 +1253,27 @@ fn recovery() -> Result<()> {
         skyward_sys::keep_log(Path::new(skyward_sys::LOG))?;
         // A recovery that ended with a function of its own in the port took
         // the port with it; going through "none" takes that function off.
+        // The port does not always go to none in time, and a recovery that
+        // gave up here would be started again and again with the port still
+        // held, leaving adb unreachable: the failure is logged and the
+        // recovery goes on, asking for adb as it does.
         if skyward_sys::prop("sys.usb.state").is_some_and(|s| s != "adb") {
-            skyward_sys::usb::set("none", std::time::Duration::from_secs(5))?;
+            if let Err(e) = skyward_sys::usb::set("none", std::time::Duration::from_secs(5)) {
+                skyward_sys::kmsg(&format!("the port did not go to none: {e:#}"))?;
+            }
         }
         skyward_sys::set_prop("sys.usb.config", "adb")?;
+        // Ask for adb, and ask again through none until the port answers:
+        // its rules run once adbd has written the descriptors the function
+        // is made of, which a port held from an earlier run does not always
+        // let happen at once.
+        for _ in 0..2 {
+            if usb_ready(std::time::Duration::from_secs(2)) {
+                break;
+            }
+            let _ = skyward_sys::usb::set("none", std::time::Duration::from_secs(3));
+            skyward_sys::set_prop("sys.usb.config", "adb")?;
+        }
         let misc = bcb::misc();
         let message = bcb::read(&misc)?;
         let request = message.request();
@@ -802,6 +1293,10 @@ fn recovery() -> Result<()> {
             skyward_sys::kmsg(&format!("misc arguments this recovery does not know: {:?}", request.unknown))?;
         }
         if request.work == bcb::Work::Exit {
+            // The system that asked for this left the active slot on itself
+            // (an update switched to it); the boot control is not up yet here
+            // to say so, and a switch would fail. On a phone without a
+            // recovery partition the UI's own reboot to system switches.
             return skyward_sys::power(if request.shutdown_after { Power::Off } else { Power::System });
         }
         // An update the system asked for starts counting its starts in misc,
@@ -844,7 +1339,7 @@ fn recovery() -> Result<()> {
             // shared blocks, which writes to the slot's own.
             let mut programs = cfg.services.clone();
             if !matches!(request.work, bcb::Work::Fastboot | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks) {
-                programs.extend(prepare(&cfg, booted_slot()?)?);
+                programs.extend(prepare(&cfg, system_slot()?)?);
             }
             let root = Path::new("/");
             ui::run(&cfg, &programs, &root.join(ramdisk::FONT), &root.join(ramdisk::MONO), request, Screen::Home, None)
@@ -967,7 +1462,7 @@ fn identify(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn slot() -> Result<()> {
+fn slot(set: Option<&str>) -> Result<()> {
     match skyward_vab::current_slot()? {
         Some(s) => println!("{}", s.suffix()),
         None => println!("(not A/B)"),
@@ -979,11 +1474,29 @@ fn slot() -> Result<()> {
         let opened = BootControl::open(&binder, &hardware);
         match opened {
             Ok(control) => {
-                let slots = control.slots()?;
-                println!("next {}", slots.active.suffix());
-                for slot in [skyward_vab::Slot::A, skyward_vab::Slot::B] {
-                    let k = slot.number() as usize;
-                    println!("{} bootable {} successful {}", slot.suffix(), slots.bootable[k], slots.successful[k]);
+                if let Some(name) = set {
+                    let target = match name {
+                        "a" | "A" => skyward_vab::Slot::A,
+                        "b" | "B" => skyward_vab::Slot::B,
+                        other => return Err(anyhow!("the slot {other:?} is not a or b")),
+                    };
+                    control.set_active(target)?;
+                    println!("the bootloader will start slot {}", target.suffix());
+                    return Ok(());
+                }
+                let slots = control.slots();
+                match slots {
+                    Ok(slots) => {
+                        println!("next {}", slots.active.suffix());
+                        for slot in [skyward_vab::Slot::A, skyward_vab::Slot::B] {
+                            let k = slot.number() as usize;
+                            println!("{} bootable {} successful {}", slot.suffix(), slots.bootable[k], slots.successful[k]);
+                        }
+                    }
+                    // A phone whose boot control is of a version that does
+                    // not tell which slot starts next cannot say so, though
+                    // it still switches between them.
+                    Err(e) => println!("{e:#}"),
                 }
                 println!("update {:?}", control.merge_status()?);
             }
@@ -991,6 +1504,62 @@ fn slot() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Stay resident with the boot control HAL already open, and switch to
+/// the recovery slot the instant sys.powerctl asks for a reboot to
+/// recovery. A watcher that opens the HAL after the property is set
+/// finds it already torn down with the reboot ("the other side is
+/// gone"); this keeps the binder connection warm and calls set_active
+/// on it before init finishes killing services.
+#[cfg(target_os = "android")]
+fn slot_watch() -> Result<()> {
+    use skyward_vab::boot::BootControl;
+    use skyward_vab::Slot;
+    use std::time::Duration;
+
+    // Phones with a real recovery partition keep the system in the boot
+    // partitions of whichever slot starts; nothing to switch.
+    let by_name = std::path::Path::new(skyward_block::BY_NAME);
+    if by_name.join("recovery_a").try_exists().unwrap_or(false) && by_name.join("recovery_b").try_exists().unwrap_or(false) {
+        return Ok(());
+    }
+    if skyward_vab::current_slot()?.is_none() {
+        return Ok(());
+    }
+
+    let (binder, hardware) = (skyward_binder::driver::Binder::open()?, skyward_binder::driver::Binder::hardware()?);
+    let control = BootControl::open(&binder, &hardware)?;
+    // Warm the connection with a no-op call so the first real one is fast.
+    let _ = control.active();
+
+    let log = |msg: &str| {
+        let _ = skyward_sys::kmsg(msg);
+    };
+    log("slot-watch: boot control open, watching sys.powerctl");
+
+    loop {
+        let p = skyward_sys::prop("sys.powerctl").unwrap_or_default();
+        if p.contains("recovery") {
+            // The HAL is still up: we opened it before the property was set.
+            match control.set_active(Slot::B) {
+                Ok(()) => log("slot-watch: switched to slot B for recovery"),
+                Err(e) => {
+                    let _ = skyward_sys::kmsg(&format!("slot-watch: set_active failed: {e:#}"));
+                }
+            }
+            // Stay a moment in case init re-asserts the property.
+            std::thread::sleep(Duration::from_millis(200));
+            return Ok(());
+        }
+        if p == "reboot," || p == "shutdown," || p.starts_with("reboot,bootloader") || p.starts_with("reboot,fastboot") || p.starts_with("reboot,edl") {
+            // Normal reboot/shutdown: leave the active slot alone.
+            return Ok(());
+        }
+        // Tight poll: the window between property set and service teardown
+        // is short. 5ms is enough and cheap for a resident watcher.
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn update() -> Result<()> {
@@ -1033,12 +1602,195 @@ fn update() -> Result<()> {
     Ok(())
 }
 
+/// Ask the phone's update server for the newest system, as the update page
+/// does; `None` where the server says this system is already the newest.
+#[cfg(target_os = "android")]
+fn system_update_check(cfg: &DeviceConfig, agent: &ureq::Agent) -> Result<Option<skyward_net::release::Release>> {
+    let server = cfg.update.as_ref().context("the phone's update server is not known")?.server.clone();
+    // The recovery runs from its own slot; the system is the other one's.
+    let booted = skyward_vab::current_slot()?.context("only an A/B phone is updated")?;
+    let slot = match skyward_block::system_slot_suffix()?.as_deref() {
+        Some("_a") => skyward_vab::Slot::A,
+        Some("_b") => skyward_vab::Slot::B,
+        _ => booted.other(),
+    };
+    let props = skyward_info::installed_props(slot)?;
+    let get = |name: &str| props.get(name).cloned().with_context(|| format!("the installed system says no {name}"));
+    let device = props
+        .get("ro.product.mod_device")
+        .or_else(|| props.get("ro.product.vendor.device"))
+        .or_else(|| props.get("ro.product.device"))
+        .cloned()
+        .unwrap_or_else(|| cfg.device.codename.clone());
+    let version = props
+        .get(&cfg.device.os_version_prop)
+        .or_else(|| props.get("ro.build.version.incremental"))
+        .cloned()
+        .with_context(|| format!("the installed system says no {}", cfg.device.os_version_prop))?;
+    let installed = skyward_net::release::Installed {
+        device,
+        version,
+        android: get("ro.build.version.release")?,
+        unlocked: skyward_block::boot_param("androidboot.flash.locked")?.as_deref() == Some("0"),
+    };
+    skyward_net::release::ask(agent, &server, &installed)
+}
+
+/// Bring the WLAN up the way the page does, wait for a join if a saved
+/// network is in range, and print how it stands. `ssid` forces a join of
+/// that name with its saved password, as a hidden network when the scan
+/// does not show it.
+#[cfg(target_os = "android")]
+fn wlan_cmd(wait_secs: u64, keep: bool, ssid: Option<&str>) -> Result<()> {
+    use skyward_net::http::Servers;
+    let cfg = DeviceConfig::load("/skyward/device.toml")?;
+    let wlan = cfg.wlan.as_ref().context("this phone's configuration brings no WLAN up")?;
+    let modules = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
+    let libraries = secure::libraries().unwrap_or_else(|e| {
+        let _ = skyward_sys::kmsg(&format!("the vendor interface's libraries are not open: {e:#}"));
+        None
+    });
+    let worker = wlan::Worker::start(wlan.clone(), modules, libraries, Servers::default())?;
+    worker.send(wlan::Command::On);
+    // Give the driver and supplicant a moment before joining by hand.
+    let warm = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while std::time::Instant::now() < warm {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let _ = worker.told();
+    }
+    if let Some(name) = ssid {
+        let password = wlan::saved_passwords()
+            .into_iter()
+            .find(|(k, _)| String::from_utf8_lossy(k) == name)
+            .map(|(_, p)| p)
+            .with_context(|| format!("no password is saved for {name}"))?;
+        worker.send(wlan::Command::Join {
+            ssid: name.as_bytes().to_vec(),
+            name: name.to_string(),
+            security: skyward_net::supplicant::Security::Psk,
+            password,
+        });
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+    let mut last = None;
+    while std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if let (Some(w), _) = worker.told() {
+            last = Some(w);
+        }
+        if let Some(w) = &last {
+            let names: Vec<String> = w.networks.iter().map(|n| format!("{}({:?})", n.name, n.security)).collect();
+            println!("power={:?} networks={:?} joined={:?}", w.power, names, w.joined.as_ref().map(|j| (&j.name, &j.stage)));
+            if let Some(skyward_net::wlan::Stage::Connected(link)) = w.joined.as_ref().map(|j| &j.stage) {
+                // While the link is up, answer whether Magisk's channel
+                // has a newer build: the process that holds the WLAN is
+                // the one that can ask, with the DNS the lease gave.
+                let dns: Servers = Default::default();
+                *dns.lock().expect("dns not held by a panicked thread") = link.dns.clone();
+                let running = crate::magisk::installed().map(|i| i.version_code).unwrap_or(0);
+                let agent = skyward_net::http::agent(dns.clone());
+                match skyward_net::magisk::ask(&agent, running) {
+                    Ok(n) if n.newer => println!("magisk-channel: newer {} ({}) at {}", n.version, n.version_code, n.url),
+                    Ok(n) => println!("magisk-channel: up to date against stable ({})", n.version),
+                    Err(e) => println!("magisk-channel: {e:#}"),
+                }
+                // The system update server, as the update page asks it.
+                match system_update_check(&cfg, &agent) {
+                    Ok(Some(r)) => println!("system-update: {} ({})", r.version, r.name),
+                    Ok(None) => println!("system-update: this system is the newest the server knows"),
+                    Err(e) => println!("system-update: {e:#}"),
+                }
+                break;
+            }
+            if matches!(w.power, skyward_net::wlan::Power::Failed(_)) {
+                break;
+            }
+        }
+    }
+    if !keep {
+        worker.send(wlan::Command::Off);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    match last {
+        Some(w) => {
+            println!("final power={:?} joined={:?}", w.power, w.joined);
+            Ok(())
+        }
+        None => bail!("the WLAN told nothing in {wait_secs} seconds"),
+    }
+}
+
 fn modules(source: &str) -> Result<()> {
     let graph = skyward_modules::parse_dep(source)?;
     let order = graph.load_order(&[]);
     println!("{} modules in dependency order", order.len());
     for m in &order {
         println!("  {m}");
+    }
+    Ok(())
+}
+
+/// Show Magisk's build and modules, change one module, ask its channel
+/// whether a newer build exists, or patch the system slot's boot in place.
+fn magisk_cmd(
+    module: Option<&str>,
+    enable: bool,
+    disable: bool,
+    remove: bool,
+    check: bool,
+    install: bool,
+    install_alpha: bool,
+) -> Result<()> {
+    if install || install_alpha {
+        let channel = if install_alpha { magisk::Channel::Alpha } else { magisk::Channel::Stable };
+        let note = magisk::install_one_click(channel)?;
+        println!("{note}");
+        println!("Magisk was written into the system slot's boot; reboot to the system to use it");
+        return Ok(());
+    }
+    if let Some(id) = module {
+        if enable {
+            magisk::set_enabled(id, true)?;
+            println!("{id} will load at the system's next start");
+            return Ok(());
+        }
+        if disable {
+            magisk::set_enabled(id, false)?;
+            println!("{id} will not load at the system's next start");
+            return Ok(());
+        }
+        if remove {
+            magisk::mark_remove(id)?;
+            println!("{id} will be removed at the system's next start");
+            return Ok(());
+        }
+        bail!("--module needs --enable, --disable, or --remove");
+    }
+    match magisk::installed() {
+        Ok(i) => println!("Magisk {} (version code {})", i.version, i.version_code),
+        Err(e) => println!("no Magisk build: {e:#}"),
+    }
+    for m in magisk::modules()? {
+        let state = match m.enabled {
+            true => "on",
+            false => "off",
+        };
+        println!("  [{state}] {} {} — {}", m.id, m.version, m.description);
+    }
+    if check {
+        let running = magisk::installed().map(|i| i.version_code).unwrap_or(0);
+        let agent = skyward_net::http::agent(Default::default());
+        match skyward_net::magisk::ask(&agent, running) {
+            Ok(newest) => {
+                if newest.newer {
+                    println!("newer Magisk available: {} (version code {})", newest.version, newest.version_code);
+                    println!("  {}", newest.url);
+                } else {
+                    println!("Magisk is up to date against the stable channel ({})", newest.version);
+                }
+            }
+            Err(e) => println!("the Magisk channel did not answer: {e:#}"),
+        }
     }
     Ok(())
 }

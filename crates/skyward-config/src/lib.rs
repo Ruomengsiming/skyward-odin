@@ -111,6 +111,17 @@ pub struct Stock {
 pub struct Wlan {
     /// The driver's kernel modules; what they depend on loads first.
     pub modules: Vec<String>,
+    /// Modules to load before `pre_writes` and before the driver's own
+    /// modules, so a platform driver can finish enumerating a PCIe device
+    /// before the driver that uses it registers.
+    #[serde(default)]
+    pub pre_modules: Vec<String>,
+    /// What is written after the driver's dependencies are loaded but before
+    /// the driver itself is loaded, each value to its file. A platform
+    /// driver that brings up a PCIe device needs this to finish enumerating
+    /// the device before the driver that uses it can register.
+    #[serde(default)]
+    pub pre_writes: Vec<Write>,
     /// What is written once they are in, each value to its file, such as
     /// what tells a platform driver it may start the chip.
     #[serde(default)]
@@ -377,6 +388,12 @@ pub struct Service {
     /// Directories for LD_LIBRARY_PATH, searched in order.
     #[serde(default)]
     pub libraries: Vec<String>,
+    /// Extra environment variables for the program, as init's setenv
+    /// lines give them. LD_PRELOAD here forces the installed system's
+    /// libhidlbase onto the keymaster chain without replacing the
+    /// recovery's copy on disk.
+    #[serde(default)]
+    pub environment: Vec<(String, String)>,
     /// The program runs once, to its end, as a service of init's marked
     /// oneshot does: it is not started again, the programs after it start
     /// once it has ended, and it has to end well.

@@ -1,0 +1,47 @@
+# odin（Xiaomi MIX 4）适配包
+
+| 项 | 值 |
+|----|-----|
+| 代号 | odin |
+| 机型 | Xiaomi MIX 4 |
+| SoC | Snapdragon 888+ |
+| 分区布局 | A/B，recovery 在 **boot** 分区 |
+| 槽位约定 | recovery = **B**，系统 = **A** |
+
+## 目录
+
+```text
+devices/odin/
+  odin.toml           # 设备描述（haptics / WLAN / keymaster / 服务）
+  magisk/             # Magisk 稳定版 30.7 boot-patch 工具
+  magisk-alpha/       # Magisk Alpha 31100 boot-patch 工具
+  pack/
+    odin_pack.py      # boot 分区打包（gzip ramdisk + AVB footer）
+    build.py          # 自动出镜像入口
+  README.md           # 本文件
+```
+
+## 本机外部输入（不进 git）
+
+| 环境变量 | 含义 | 示例 |
+|----------|------|------|
+| `SKYWARD_ODIN_STOCK` | stock `boot.img` | `E:\小米MIX4刷机\payload-dumper-go_64\img\boot.img` |
+| `SKYWARD_ODIN_LIBS` | recovery 所需系统 so | `E:\MiMoProject\mix4-twrp\libs` |
+| `SKYWARD_ODIN_OUT` | 输出镜像 | 默认 `out/skyward-odin.img` |
+
+## 构建
+
+```bash
+cargo ndk -t arm64-v8a -P 30 build --release -p skyward
+python devices/odin/pack/build.py
+```
+
+## 已知要点
+
+- **fstab：** `fstab.default`（非 `fstab.qcom`）
+- **解密：** Keymaster 4.1 HIDL + QSEE；见 `docs/CHANGES.md`
+- **WiFi：** 必须先就位 `amss.bin` 等固件，否则 `fs_ready` 后 panic
+- **Magisk：** UI/CLI 双通道一键安装写 `boot_a`
+- **触觉：** AW8697，`scale_samples`，打开时拉 gain/vmax
+
+更完整的改动清单见 `docs/CHANGES.md`，适配方法见 `docs/ADAPTATION.md`。

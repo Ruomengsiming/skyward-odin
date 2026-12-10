@@ -116,7 +116,12 @@ pub(crate) fn libraries_of(path: &str, bundle: Option<&Path>) -> Vec<String> {
         _ => (&SYSTEM_LIBRARIES, &[]),
     };
     let bundle = bundle.map(|dir| dir.to_string_lossy().into_owned());
-    own.iter().map(|l| l.to_string()).chain(bundle).chain(shared.iter().map(|l| l.to_string())).collect()
+    // The installed system's own libraries come first: they are one coherent
+    // build, and the phone's programs (the keymaster interface among them)
+    // are built against them. The recovery's own folder holds a different
+    // build, and a program that loads it first finds symbols the installed
+    // system's libraries do not export.
+    shared.iter().map(|l| l.to_string()).chain(own.iter().map(|l| l.to_string())).chain(bundle).collect()
 }
 
 /// A program to start, with what init gives it that a recovery has to
@@ -133,9 +138,11 @@ pub struct Started {
 }
 
 impl From<Service> for Started {
-    /// A program init gives nothing besides what `service` says.
+    /// What init gives a program besides what `service` says: the
+    /// environment the configuration sets for it.
     fn from(service: Service) -> Started {
-        Started { service, sockets: Vec::new(), environment: Vec::new(), anew: false }
+        let environment = service.environment.clone();
+        Started { service, sockets: Vec::new(), environment, anew: false }
     }
 }
 
@@ -408,6 +415,7 @@ fn started(phone: &Phone, program: &Program, ready: Ready, registers: Vec<String
         path: phone.started_from(&program.path),
         args: program.args.clone(),
         libraries: libraries_of(&program.path, phone.bundle.as_deref()),
+        environment: Vec::new(),
         oneshot: false,
         ready_property,
         ready_service,

@@ -21,7 +21,7 @@ const STORAGE: &str = "storage";
 const USB_DRIVE: &str = "usb_drive";
 /// The logs exported, and where they go, by name, in the order of the page
 /// that exports them.
-const LOGS: [&str; 2] = ["recovery", "kernel"];
+const LOGS: [&str; 3] = ["recovery", "kernel", "logcat"];
 const LOG_PLACES: [&str; 2] = ["temporary", "storage"];
 
 /// The settings as they are kept. A value missing is the one a recovery
@@ -334,7 +334,7 @@ mod tests {
             backup_to: Place::UsbDrive,
             compress: true,
             verify: false,
-            logs: [false, true],
+            logs: [false, true, true],
             logs_to: 1,
             ..State::default()
         };
@@ -397,7 +397,7 @@ mod tests {
         assert!(!state.language_chosen);
         assert_eq!(state.system_zone, None, "a zone the recovery carries no rules for");
         assert_eq!(state.backup, [true, false, false, false, false], "a part this version has not is left out");
-        assert_eq!(state.logs, [false, true]);
+        assert_eq!(state.logs, [false, true, false]);
     }
 
     #[test]
