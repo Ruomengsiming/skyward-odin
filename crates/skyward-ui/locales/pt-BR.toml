@@ -555,6 +555,7 @@ install_note = "Escolha um zip do Magisk para instalar. Ele aplica patch no boot
 reinstall = "Reinstalar a partir de um zip"
 one_click = "Instalação com um clique"
 one_click_alpha = "Instalação com um clique (alpha)"
+uninstall = "Desinstalar o Magisk"
 new_version = "Magisk {version} mais recente disponível"
 
 [screenshot]
@@ -580,6 +581,7 @@ merge = "Deslize para mesclar"
 fix = "Deslize para corrigir"
 switch_and_reboot = "Deslize para trocar e reiniciar"
 remove = "Deslize para remover"
+uninstall_magisk = "Deslizar para desinstalar o Magisk"
 
 [page]
 home = "Início"

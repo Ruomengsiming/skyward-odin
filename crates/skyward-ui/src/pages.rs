@@ -1,6 +1,7 @@
 use crate::app::{
     Action, BackupAt, BackupEnd, BackupJob, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
-    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keys, MagiskCheck, MagiskChannel, Pick,
+    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keys, MagiskCheck, MagiskChannel,
+    MagiskConfirm, Pick,
     Place, Region, Rows, Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target,
     UsbDrive, UsbLink, Wipe, ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF,
     TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, starting,
@@ -139,6 +140,10 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
         Confirm::SwitchSystem => (confirm::SWITCH_AND_REBOOT, false),
         Confirm::RemoveSystem => (confirm::REMOVE, true),
         Confirm::InstallSystem => (confirm::INSTALL, false),
+        Confirm::Magisk => match s.magisk_confirm {
+            Some(MagiskConfirm::Uninstall) => (confirm::UNINSTALL_MAGISK, true),
+            Some(MagiskConfirm::Install(_)) | None => (confirm::INSTALL, false),
+        },
     };
     (s.lang.pick(label), danger)
 }
@@ -3076,11 +3081,39 @@ pub fn magisk(cx: &Ctx) -> Frame {
         }
         None => return Frame::new(t, c, out, title, top),
     };
-    // No Magisk yet: offer the zip that installs it, as TWRP does.
+    // No Magisk yet: still offer one-click install — the tools ride in
+    // the recovery — beside the zip, as TWRP does.
     if !info.installed() {
-        let none = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::magisk::NONE)).icon(GREEN, Icon::Install).trail(Trail::Arrow)]);
-        out.extend(hits(&none.rows, &[Action::Open(Screen::Choose(Place::Storage))]));
-        let note = widgets::footnote(&mut c, t, f, none.bottom, l.pick(texts::magisk::INSTALL_NOTE));
+        let none = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::magisk::NONE)).trail(Trail::None)]);
+        let y = none.bottom;
+        let actions = widgets::list(
+            &mut c,
+            t,
+            f,
+            y,
+            &[
+                Row::new(l.pick(texts::magisk::ONE_CLICK)).icon(GREEN, Icon::Install).trail(Trail::Arrow),
+                Row::new(l.pick(texts::magisk::ONE_CLICK_ALPHA)).icon(GREEN, Icon::Install).trail(Trail::Arrow),
+                Row::new(l.pick(texts::magisk::REINSTALL)).icon(GREEN, Icon::Install).trail(Trail::Arrow),
+            ],
+        );
+        out.extend(hits(
+            &actions.rows,
+            &[
+                Action::InstallMagisk(MagiskChannel::Stable),
+                Action::InstallMagisk(MagiskChannel::Alpha),
+                Action::Open(Screen::Choose(Place::Storage)),
+            ],
+        ));
+        let y = if s.magisk_confirm.is_some() {
+            let (label, danger) = confirm_label(Confirm::Magisk, s);
+            let track = widgets::confirm(&mut c, t, f, actions.bottom + t.m.dp(16.0), label, danger, s.confirm);
+            out.push(Hit { rect: track, action: Action::Confirm(Confirm::Magisk) });
+            track.y + track.h
+        } else {
+            actions.bottom
+        };
+        let note = widgets::footnote(&mut c, t, f, y + t.m.dp(12.0), l.pick(texts::magisk::INSTALL_NOTE));
         return Frame::new(t, fit(c, t, note), out, title, top);
     }
     // Installed: show the build, offer one-click install over it and a zip.
@@ -3095,6 +3128,7 @@ pub fn magisk(cx: &Ctx) -> Frame {
             Row::new(l.pick(texts::magisk::ONE_CLICK)).icon(GREEN, Icon::Install).trail(Trail::Arrow),
             Row::new(l.pick(texts::magisk::ONE_CLICK_ALPHA)).icon(GREEN, Icon::Install).trail(Trail::Arrow),
             Row::new(l.pick(texts::magisk::REINSTALL)).icon(GREEN, Icon::Install).trail(Trail::Arrow),
+            Row::new(l.pick(texts::magisk::UNINSTALL)).icon(RED, Icon::Wipe).trail(Trail::Arrow),
         ],
     );
     out.extend(hits(
@@ -3103,9 +3137,19 @@ pub fn magisk(cx: &Ctx) -> Frame {
             Action::InstallMagisk(MagiskChannel::Stable),
             Action::InstallMagisk(MagiskChannel::Alpha),
             Action::Open(Screen::Choose(Place::Storage)),
+            Action::UninstallMagisk,
         ],
     ));
     let y = actions.bottom;
+    // A one-click choice waits under a swipe, as the wipe page does.
+    let y = if s.magisk_confirm.is_some() {
+        let (label, danger) = confirm_label(Confirm::Magisk, s);
+        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(16.0), label, danger, s.confirm);
+        out.push(Hit { rect: track, action: Action::Confirm(Confirm::Magisk) });
+        track.y + track.h
+    } else {
+        y
+    };
     // Asking the channel for a newer build, as the Skyward page does.
     let y = match &s.magisk_check {
         MagiskCheck::Asking => widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::update::CHECKING)).trail(Trail::None)]).bottom,

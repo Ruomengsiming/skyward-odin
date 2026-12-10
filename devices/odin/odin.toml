@@ -231,7 +231,15 @@ resonance = "/sys/bus/i2c/drivers/aw8697_haptic/0-005a/f0"
 # The recovery also lifts the driver's gain and vmax when it opens the
 # motor, so the top of the slider is as hard as the hardware goes.
 scale_samples = true
-strength = { lightest = 0.5, strongest = 1.0 }
+# Continuous range: lightest is a floor, not a lock — from a soft tap
+# to full drive stays available on the slider.
+strength = { lightest = 0.2, strongest = 1.0 }
+# The USB input current sits at 100 mA until something raises it: the
+# cable is seen and status says Charging, but the battery still goes down.
+# The driver caps the ask at 500 mA on this phone.
+[charging]
+input_current_limit = 500000
+
 # The boot control: which slot the bootloader starts next, and whether
 # each has started fully. The recovery reads it to show and to switch
 # the slots.

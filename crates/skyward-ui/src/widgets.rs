@@ -3443,6 +3443,8 @@ mod tests {
         assert!(two.3 - two.1 > one.3 - one.1 && two.1 == one.1, "taller, from the same top: {one:?} {two:?}");
     }
 
+    // Reads locale files from disk: host-only.
+    #[cfg(not(target_os = "android"))]
     #[test]
     fn every_language_s_words_on_keys_and_sliders_stay_legible() {
         let t = Theme::light(1200, 2608, 3.0);

@@ -545,6 +545,7 @@ install_note = "インストールする Magisk zip を選択します。シス�
 reinstall = "zip から再インストール"
 one_click = "ワンタップでインストール"
 one_click_alpha = "ワンタップでインストール（Alpha）"
+uninstall = "Magiskをアンインストール"
 new_version = "新しい Magisk {version} が利用可能です"
 
 [screenshot]
@@ -570,6 +571,7 @@ merge = "スライドしてマージ"
 fix = "スライドして修復"
 switch_and_reboot = "スライドして切り替えと再起動"
 remove = "スライドして削除"
+uninstall_magisk = "スワイプして Magisk をアンインストール"
 
 [page]
 home = "ホーム"

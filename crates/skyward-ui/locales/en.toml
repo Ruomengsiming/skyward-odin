@@ -628,6 +628,7 @@ install_note = "Choose a Magisk zip to install. It patches the system slot boot 
 reinstall = "Reinstall from a zip"
 one_click = "One-click install (stable)"
 one_click_alpha = "One-click install (alpha)"
+uninstall = "Uninstall Magisk"
 new_version = "Newer Magisk {version} is available"
 
 [screenshot]
@@ -654,6 +655,7 @@ merge = "Slide to merge"
 fix = "Slide to fix"
 switch_and_reboot = "Slide to switch and reboot"
 remove = "Slide to remove"
+uninstall_magisk = "Slide to uninstall Magisk"
 
 # What pages are called, both on the rows that open them and in their own
 # titles.

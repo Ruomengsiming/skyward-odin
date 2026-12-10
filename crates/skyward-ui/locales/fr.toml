@@ -555,6 +555,7 @@ install_note = "Choisir une zip Magisk a installer. Elle patche le boot du slot 
 reinstall = "Réinstaller depuis une zip"
 one_click = "Installation en un clic"
 one_click_alpha = "Installation en un clic (alpha)"
+uninstall = "Désinstaller Magisk"
 new_version = "Magisk {version} plus récente disponible"
 
 [screenshot]
@@ -580,6 +581,7 @@ merge = "Glisser pour fusionner"
 fix = "Glisser pour corriger"
 switch_and_reboot = "Glisser pour basculer et redémarrer"
 remove = "Glisser pour supprimer"
+uninstall_magisk = "Glisser pour désinstaller Magisk"
 
 [page]
 home = "Accueil"

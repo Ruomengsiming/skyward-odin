@@ -198,6 +198,8 @@ pub struct State {
     pub magisk: Option<Result<MagiskInfo, String>>,
     /// How far asking Magisk's channel has come.
     pub magisk_check: MagiskCheck,
+    /// One-click Magisk work waiting under the swipe-to-confirm, if any.
+    pub magisk_confirm: Option<MagiskConfirm>,
     /// How fast data went over the network joined in the last second.
     pub traffic: Traffic,
 }
@@ -289,6 +291,7 @@ impl Default for State {
             skyward_check: SkywardCheck::Idle,
             magisk: None,
             magisk_check: MagiskCheck::Idle,
+            magisk_confirm: None,
             skyward_job: None,
             traffic: Traffic::default(),
         }

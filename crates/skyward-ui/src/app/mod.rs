@@ -232,6 +232,15 @@ pub enum Confirm {
     RemoveSystem,
     /// Install the system the installer holds with the room chosen.
     InstallSystem,
+    /// One-click Magisk work the Magisk page asked for: a swipe runs it.
+    Magisk,
+}
+
+/// What the Magisk page's swipe-to-confirm is about to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MagiskConfirm {
+    Install(MagiskChannel),
+    Uninstall,
 }
 
 /// What a control does when touched.
@@ -305,6 +314,9 @@ pub enum Action {
     /// Patch the system slot's boot with Magisk in one step, on the
     /// channel this names.
     InstallMagisk(MagiskChannel),
+    /// Take Magisk out of the system slot's boot and /data/adb, keeping
+    /// the recovery-slot watcher so Skyward still starts.
+    UninstallMagisk,
     /// Ask Magisk's channel for the newest stable build.
     CheckMagisk,
     /// Pick this system to start next; a swipe then switches to it.
@@ -616,6 +628,8 @@ pub enum Effect {
     /// carries for `channel` and write it back, telling how it went with
     /// [`App::magisk_installed`].
     InstallMagisk(MagiskChannel),
+    /// Remove Magisk, telling how it went with [`App::magisk_installed`].
+    UninstallMagisk,
     /// Download `build` and write it into the recovery partitions, telling
     /// how it goes with [`App::skyward_progress`] and
     /// [`App::skyward_ended`].

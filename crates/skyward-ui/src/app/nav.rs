@@ -118,6 +118,9 @@ impl App {
                 self.state.file = None;
                 self.state.asking_delete = false;
             }
+            Screen::Magisk => {
+                self.state.magisk_confirm = None;
+            }
             // Changes not saved are given up only by going back again while
             // the warning shows.
             Screen::Editor => {

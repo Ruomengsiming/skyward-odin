@@ -560,6 +560,7 @@ install_note = "Выберите zip-файл Magisk для установки. 
 reinstall = "Переустановить из zip"
 one_click = "Установка в один клик"
 one_click_alpha = "Установка в один клик (alpha)"
+uninstall = "Удалить Magisk"
 new_version = "Доступна более новая Magisk {version}"
 
 [screenshot]
@@ -585,6 +586,7 @@ merge = "Свайп для слияния"
 fix = "Свайп для исправления"
 switch_and_reboot = "Свайп для переключения и перезагрузки"
 remove = "Свайп для удаления"
+uninstall_magisk = "Проведите, чтобы удалить Magisk"
 
 [page]
 home = "Главная"

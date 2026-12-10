@@ -545,6 +545,7 @@ install_note = "Pilih zip Magisk untuk dipasang. Zip ini menambal boot slot sist
 reinstall = "Pasang ulang dari zip"
 one_click = "Instalasi sekali klik"
 one_click_alpha = "Instalasi sekali klik (alpha)"
+uninstall = "Copotong Magisk"
 new_version = "Magisk {version} lebih baru tersedia"
 
 [screenshot]
@@ -570,6 +571,7 @@ merge = "Geser untuk gabungkan"
 fix = "Geser untuk perbaiki"
 switch_and_reboot = "Geser untuk beralih dan mulai ulang"
 remove = "Geser untuk hapus"
+uninstall_magisk = "Geser untuk copot Magisk"
 
 [page]
 home = "Beranda"

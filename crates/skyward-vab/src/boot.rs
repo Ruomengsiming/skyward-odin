@@ -33,11 +33,13 @@ const GET_ACTIVE: u32 = 1;
 const GET_MERGE_STATUS: u32 = 4;
 const IS_BOOTABLE: u32 = 6;
 const IS_SUCCESSFUL: u32 = 7;
+const MARK_SUCCESSFUL: u32 = 8;
 const SET_ACTIVE_SLOT: u32 = 9;
 const SET_SNAPSHOT_MERGE_STATUS: u32 = 11;
 
 /// The methods, numbered as the older kind numbers them: the first
 /// version's in their order, then those each later version added.
+const MARK_SUCCESSFUL_OLDER: u32 = 3;
 const SET_ACTIVE: u32 = 4;
 const BOOTABLE: u32 = 6;
 const SUCCESSFUL: u32 = 7;
@@ -231,6 +233,24 @@ impl<'a> BootControl<'a> {
                     Some(why) => bail!("the boot control would not {}: {why}", what()),
                 }
             }
+        }
+    }
+
+    /// Tell the bootloader the running slot started fully, so it is not
+    /// treated as a failed start and switched away from. A slot that only
+    /// ever runs recovery never gets this mark from Android itself.
+    pub fn mark_successful(&self) -> Result<()> {
+        let what = || "mark the running slot as started fully".to_string();
+        match self {
+            BootControl::Newer(c) => newer(c, MARK_SUCCESSFUL, |_| {}, |_r| Ok(())).with_context(what),
+            BootControl::Older(c) => older(c, FIRST, MARK_SUCCESSFUL_OLDER, |_| {}, |r| {
+                // CommandResult: SUCCESS = 0.
+                match r.i32()? {
+                    0 => Ok(()),
+                    other => bail!("the boot control answered {other}"),
+                }
+            })
+            .with_context(what),
         }
     }
 }

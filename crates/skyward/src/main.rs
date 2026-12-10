@@ -111,11 +111,15 @@ enum Cmd {
         check: bool,
         /// Patch the system slot's boot with the stable Magisk tools the
         /// recovery carries and write it back: the one-click install.
-        #[arg(long, conflicts_with = "install_alpha")]
+        #[arg(long, conflicts_with_all = ["install_alpha", "uninstall"])]
         install: bool,
         /// The same with the alpha Magisk tools instead.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["uninstall"])]
         install_alpha: bool,
+        /// Clean Magisk's extra modules, keeping skyward_slot so a reboot
+        /// to recovery still starts Skyward (the system image is erofs).
+        #[arg(long)]
+        uninstall: bool,
     },
     /// Bring the WLAN up, join a saved network if one is in range, and
     /// print how it stands: a check that the driver and auto-join work.
@@ -351,8 +355,8 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Magisk { module, enable, disable, remove, check, install, install_alpha } => {
-            magisk_cmd(module.as_deref(), enable, disable, remove, check, install, install_alpha)
+        Cmd::Magisk { module, enable, disable, remove, check, install, install_alpha, uninstall } => {
+            magisk_cmd(module.as_deref(), enable, disable, remove, check, install, install_alpha, uninstall)
         }
         #[cfg(target_os = "android")]
         Cmd::Wlan { wait, keep, ssid } => wlan_cmd(wait, keep, ssid.as_deref()),
@@ -1175,6 +1179,52 @@ fn usb_ready(until: std::time::Duration) -> bool {
     ready()
 }
 
+/// Raise every USB `input_current_limit` under the platform the charger
+/// sits on, to `want` microamps. The value the driver had is returned.
+/// A phone whose charger leaves the limit at a floor that only covers the
+/// recovery's own load charges the battery not at all until this runs.
+#[cfg(target_os = "android")]
+fn raise_usb_input_current(want: u64) -> Result<u64> {
+    fn find(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+        if depth == 0 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.file_name().is_some_and(|n| n == "input_current_limit") {
+                out.push(path.clone());
+            } else if path.is_dir() && !path.is_symlink() {
+                find(&path, depth - 1, out);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    find(Path::new("/sys/devices/platform"), 7, &mut found);
+    if found.is_empty() {
+        bail!("no USB input_current_limit is under /sys/devices/platform");
+    }
+    let mut was = 0u64;
+    let mut wrote = 0;
+    let mut last_err = None;
+    for path in &found {
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let old: u64 = text.trim().parse().unwrap_or(0);
+        was = was.max(old);
+        match std::fs::write(path, want.to_string()) {
+            Ok(()) => wrote += 1,
+            Err(e) => last_err = Some(format!("{}: {e}", path.display())),
+        }
+    }
+    if wrote == 0 {
+        bail!(
+            "no input_current_limit accepted {want}{}",
+            last_err.map(|e| format!(" ({e})")).unwrap_or_default()
+        );
+    }
+    Ok(was)
+}
+
 fn mount_firmware(partition: &str) -> Result<()> {
     let shown = Path::new(FIRMWARE_SHOWN);
     if skyward_block::mount::is_mount_point(shown)? {
@@ -1340,6 +1390,68 @@ fn recovery() -> Result<()> {
             let mut programs = cfg.services.clone();
             if !matches!(request.work, bcb::Work::Fastboot | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks) {
                 programs.extend(prepare(&cfg, system_slot()?)?);
+            }
+            // After prepare: the boot control service is up. Keep this
+            // recovery's slot the one that starts, and tell the bootloader
+            // it started — a slot that only ever runs recovery never gets
+            // Android's mark, and an unmarked slot can be switched away
+            // from so a reboot finds the system instead of Skyward.
+            if let Some(current) = skyward_vab::current_slot().ok().flatten() {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                match (skyward_binder::driver::Binder::open(), skyward_binder::driver::Binder::hardware()) {
+                    (Ok(binder), Ok(hardware)) => {
+                        if let Ok(control) = skyward_vab::boot::BootControl::open(&binder, &hardware) {
+                            if control.active().ok() != Some(current) {
+                                match control.set_active(current) {
+                                    Ok(()) => {
+                                        let _ = skyward_sys::kmsg(&format!("recovery pinned slot {} to start", current.suffix()));
+                                    }
+                                    Err(e) => {
+                                        let _ = skyward_sys::kmsg(&format!("pin recovery slot: {e:#}"));
+                                    }
+                                }
+                            }
+                            match control.mark_successful() {
+                                Ok(()) => {
+                                    let _ = skyward_sys::kmsg(&format!("slot {} marked successful", current.suffix()));
+                                }
+                                Err(e) => {
+                                    let _ = skyward_sys::kmsg(&format!("mark slot {} successful: {e:#}", current.suffix()));
+                                }
+                            }
+                        }
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        let _ = skyward_sys::kmsg(&format!("boot control not up to pin the recovery slot: {e:#}"));
+                    }
+                }
+            }
+            // The charger driver may leave the USB input current at a
+            // floor that only holds the phone's own load: raise it as the
+            // configuration asks, so the battery actually charges. The
+            // charger re-inits after the services start and puts the
+            // limit back, so it is raised again once things have settled.
+            if let Some(charging) = &cfg.charging {
+                let want = charging.input_current_limit;
+                match raise_usb_input_current(want) {
+                    Ok(was) => {
+                        let _ = skyward_sys::kmsg(&format!("charging: USB input current limit {want} µA (was {was})"));
+                    }
+                    Err(e) => {
+                        let _ = skyward_sys::kmsg(&format!("charging: raise USB input current: {e:#}"));
+                    }
+                }
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    match raise_usb_input_current(want) {
+                        Ok(was) => {
+                            let _ = skyward_sys::kmsg(&format!("charging: USB input current limit again {want} µA (was {was})"));
+                        }
+                        Err(e) => {
+                            let _ = skyward_sys::kmsg(&format!("charging: raise USB input current again: {e:#}"));
+                        }
+                    }
+                });
             }
             let root = Path::new("/");
             ui::run(&cfg, &programs, &root.join(ramdisk::FONT), &root.join(ramdisk::MONO), request, Screen::Home, None)
@@ -1707,7 +1819,12 @@ fn wlan_cmd(wait_secs: u64, keep: bool, ssid: Option<&str>) -> Result<()> {
             }
         }
     }
-    if !keep {
+    if keep {
+        // Leave the supplicant and its thread up for the UI to adopt:
+        // Drop would otherwise send End and take the network down with
+        // this command's process.
+        std::mem::forget(worker);
+    } else {
         worker.send(wlan::Command::Off);
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
@@ -1740,7 +1857,15 @@ fn magisk_cmd(
     check: bool,
     install: bool,
     install_alpha: bool,
+    uninstall: bool,
 ) -> Result<()> {
+    use skyward_net::http::Servers;
+    if uninstall {
+        let note = magisk::uninstall_one_click()?;
+        println!("{note}");
+        println!("Reboot to the system when ready; reboot to recovery still starts Skyward");
+        return Ok(());
+    }
     if install || install_alpha {
         let channel = if install_alpha { magisk::Channel::Alpha } else { magisk::Channel::Stable };
         let note = magisk::install_one_click(channel)?;
@@ -1779,7 +1904,23 @@ fn magisk_cmd(
     }
     if check {
         let running = magisk::installed().map(|i| i.version_code).unwrap_or(0);
-        let agent = skyward_net::http::agent(Default::default());
+        // The DNS the network gave, left by the process that joined it:
+        // this process has no lease of its own.
+        let mut servers: Vec<std::net::Ipv4Addr> = Vec::new();
+        if let Ok(text) = std::fs::read_to_string(std::path::Path::new(skyward_sys::RUN).join("wlan-dns")) {
+            for line in text.lines() {
+                if let Ok(ip) = line.trim().parse() {
+                    servers.push(ip);
+                }
+            }
+        }
+        if servers.is_empty() {
+            println!("no network: join Wi-Fi on the Wi-Fi page first, then check again");
+            return Ok(());
+        }
+        let dns: Servers = Default::default();
+        *dns.lock().expect("dns not held by a panicked thread") = servers;
+        let agent = skyward_net::http::agent(dns);
         match skyward_net::magisk::ask(&agent, running) {
             Ok(newest) => {
                 if newest.newer {

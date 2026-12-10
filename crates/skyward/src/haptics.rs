@@ -34,6 +34,9 @@ pub struct Haptics {
     click: Click,
     ticks: Click,
     strength: Strength,
+    /// Where the driver keeps its resonance file, beside which its gain
+    /// and voltage ceiling live; re-lifted before each click.
+    resonance: String,
     /// Whether the driver is given the strength in the samples it plays.
     scale_samples: bool,
     /// The click playing, by its slot and its count, until it is taken
@@ -75,7 +78,16 @@ impl Haptics {
             }
         };
         let ticks = Click::Samples { data: ticks(hz), rate: TICKS_RATE };
-        Ok(Haptics { dev, click, ticks, strength: cfg.strength, scale_samples: cfg.scale_samples, playing: Arc::new(Mutex::new(None)), clicks: 0 })
+        Ok(Haptics {
+            dev,
+            click,
+            ticks,
+            strength: cfg.strength,
+            resonance: cfg.resonance.clone(),
+            scale_samples: cfg.scale_samples,
+            playing: Arc::new(Mutex::new(None)),
+            clicks: 0,
+        })
     }
 
     /// One short click at the strength the slider's `position` gives, after
@@ -95,11 +107,30 @@ impl Haptics {
     fn start(&mut self, ticks: bool, share: f32) -> Result<Duration> {
         let mut playing = self.playing.lock().expect("no thread panics while it holds the click playing");
         if let Some((slot, _)) = playing.take() {
-            erase(&self.dev, slot).context("take away the click still playing")?;
+            // Taking the last click away is best-effort: a driver that
+            // already dropped it must not stop the next one from loading.
+            let _ = erase(&self.dev, slot);
         }
+        // The driver's gain may have been reset since the motor was
+        // opened; put the ceiling back so a click is never played soft
+        // or not at all because a register drifted.
+        lift_driver(&self.resonance);
         let effect = if ticks { &self.ticks } else { &self.click };
-        let loaded = upload(&self.dev, effect, share, self.scale_samples).context("load the click")?;
-        play(&mut self.dev, loaded.slot).context("play the click")?;
+        // One retry: the queue can still be settling from the erase.
+        let loaded = match upload(&self.dev, effect, share, self.scale_samples) {
+            Ok(l) => l,
+            Err(first) => {
+                std::thread::sleep(Duration::from_millis(4));
+                upload(&self.dev, effect, share, self.scale_samples).map_err(|e| {
+                    anyhow!("load the click: {first}; retry: {e}")
+                })?
+            }
+        };
+        if let Err(e) = play(&mut self.dev, loaded.slot) {
+            // A play refused after a good load is retried once as well.
+            std::thread::sleep(Duration::from_millis(4));
+            play(&mut self.dev, loaded.slot).with_context(|| format!("play the click (first: {e})"))?;
+        }
         self.clicks += 1;
         let this = (loaded.slot, self.clicks);
         *playing = Some(this);

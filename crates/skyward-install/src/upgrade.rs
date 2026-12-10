@@ -1,7 +1,7 @@
 //! A newer build of Skyward, as its release zips it: the image in the zip,
-//! checked to be Skyward for this phone, and the recovery partitions it
-//! goes into, those of the slot that starts next and of any other slot
-//! that holds Skyward.
+//! checked to be Skyward for this phone, and the partitions it goes into:
+//! those that hold Skyward now — and, on a phone with a recovery
+//! partition, also the slot that starts next.
 
 use crate::image;
 use anyhow::{ensure, Context, Result};
@@ -9,8 +9,6 @@ use skyward_vab::Slot;
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-
-const PARTITION: &str = "recovery";
 
 /// The image the zip at `path` holds, its only entry, read whole.
 pub fn unzip(path: &Path) -> Result<Vec<u8>> {
@@ -33,26 +31,31 @@ pub fn check(image: &[u8], codename: &str) -> Result<()> {
     Ok(())
 }
 
-/// The slots whose recovery partition, among the links in `dir`, the newer
-/// build goes into, slot A first: `next`, the slot that starts next, and
-/// any other whose partition holds Skyward now, any build of it.
+/// The slots the newer build goes into, slot A first: any that hold
+/// Skyward now, any build of it. On a phone with a recovery partition the
+/// slot that starts next is included too — its recovery partition is not
+/// the system's boot. On recovery-as-boot that slot's boot *is* the
+/// system, so it is never written unless it already holds Skyward.
 pub fn slots(dir: &Path, next: Slot) -> Result<Vec<Slot>> {
+    let home = image::recovery_home(dir);
     let mut slots = Vec::new();
     for slot in [Slot::A, Slot::B] {
-        let path = image::device(dir, PARTITION, slot);
+        let path = image::device(dir, home, slot);
         let mut file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
         image::drop_cache(&file).with_context(|| format!("drop the cached pages of {}", path.display()))?;
-        if slot == next || image::is_skyward(&mut file).with_context(|| format!("look into {}", path.display()))? {
+        let holds = image::is_skyward(&mut file).with_context(|| format!("look into {}", path.display()))?;
+        if holds || (home == "recovery" && slot == next) {
             slots.push(slot);
         }
     }
     Ok(slots)
 }
 
-/// Write `image` into the recovery partitions of `slots`, among the links
+/// Write `image` into those partitions of `slots`, among the links
 /// in `dir`, and read each back; `progress` hears the bytes so far, of all.
 pub fn write(dir: &Path, image: &[u8], slots: &[Slot], progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
-    let devices: Vec<PathBuf> = slots.iter().map(|&slot| image::device(dir, PARTITION, slot)).collect();
+    let home = image::recovery_home(dir);
+    let devices: Vec<PathBuf> = slots.iter().map(|&slot| image::device(dir, home, slot)).collect();
     image::flash(&mut Cursor::new(image), image.len() as u64, &devices, progress)
 }
 

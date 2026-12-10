@@ -413,6 +413,15 @@ pub fn device(dir: &Path, name: &str, slot: Slot) -> PathBuf {
     dir.join(format!("{name}{}", slot.suffix()))
 }
 
+/// Where this phone keeps recovery among the links in `dir`: a `recovery`
+/// partition pair when the phone has one, otherwise the `boot` partitions
+/// (recovery-as-boot, as MIX 4 does). System OTA and Skyward's own update
+/// write this partition, not `recovery`, on the latter kind of phone.
+pub fn recovery_home(dir: &Path) -> &'static str {
+    let has = dir.join("recovery_a").try_exists().unwrap_or(false) && dir.join("recovery_b").try_exists().unwrap_or(false);
+    if has { "recovery" } else { "boot" }
+}
+
 /// Where a partition an image can go to is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {

@@ -155,6 +155,8 @@ mod tests {
         }
     }
 
+    // Reads the source tree and locale files from disk: host-only.
+    #[cfg(not(target_os = "android"))]
     #[test]
     fn the_typeface_draws_every_text_the_pages_write() {
         let f = crate::font::bundled();

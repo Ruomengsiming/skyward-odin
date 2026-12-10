@@ -550,6 +550,7 @@ install_note = "Kurulacak bir Magisk zip secin. Sistem yuvasinin boot yamasini u
 reinstall = "Zip dosyasından yeniden yükle"
 one_click = "Tek tıkla kur"
 one_click_alpha = "Tek tıkla kur (alpha)"
+uninstall = "Magisk kaldir"
 new_version = "Daha yeni Magisk {version} var"
 
 [screenshot]
@@ -575,6 +576,7 @@ merge = "Birleştirmek için kaydırın"
 fix = "Düzeltmek için kaydırın"
 switch_and_reboot = "Geçip yeniden başlatmak için kaydırın"
 remove = "Kaldırmak için kaydırın"
+uninstall_magisk = "Magisk’i kaldırmak için kaydır"
 
 [page]
 home = "Ana sayfa"

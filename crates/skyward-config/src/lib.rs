@@ -82,6 +82,10 @@ pub struct DeviceConfig {
     /// The phone's WLAN, on phones whose driver the recovery brings up.
     #[serde(default)]
     pub wlan: Option<Wlan>,
+    /// How the recovery lets the charger work, on phones whose input
+    /// current is held low until something raises it.
+    #[serde(default)]
+    pub charging: Option<Charging>,
     /// Where the phone maker answers which system is the newest, on phones
     /// whose server the recovery knows.
     #[serde(default)]
@@ -261,6 +265,16 @@ pub struct Haptics {
 pub struct Strength {
     pub lightest: f32,
     pub strongest: f32,
+}
+
+/// How the recovery lets the charger push current into the battery, on
+/// phones whose USB input current sits at a floor until something raises
+/// it — otherwise the cable is seen and the battery still goes down.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Charging {
+    /// The USB input current limit in microamps the recovery asks for
+    /// when it starts. The driver may cap it lower.
+    pub input_current_limit: u64,
 }
 
 /// What the recovery's own logd, which keeps what programs log for

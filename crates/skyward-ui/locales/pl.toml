@@ -560,6 +560,7 @@ install_note = "Wybierz zip Magisk do instalacji. Lata boot slotu systemowego i 
 reinstall = "Zainstaluj ponownie z zip"
 one_click = "Instalacja jednym kliknięciem"
 one_click_alpha = "Instalacja jednym kliknięciem (alpha)"
+uninstall = "Odinstaluj Magisk"
 new_version = "Dostępna nowsza Magisk {version}"
 
 [screenshot]
@@ -585,6 +586,7 @@ merge = "Przesuń, aby scalić"
 fix = "Przesuń, aby naprawić"
 switch_and_reboot = "Przesuń: przełącz i zrestartuj"
 remove = "Przesuń, aby usunąć"
+uninstall_magisk = "Przesuń, aby odinstalować Magisk"
 
 [page]
 home = "Ekran główny"

@@ -545,6 +545,7 @@ install_note = "選擇 Magisk 壓縮包安裝。會修補系統槽的 boot 並�
 reinstall = "從壓縮包重裝"
 one_click = "一鍵安裝"
 one_click_alpha = "一鍵安裝（Alpha）"
+uninstall = "卸載 Magisk"
 new_version = "有更新的 Magisk {version}"
 
 [screenshot]
@@ -570,6 +571,7 @@ merge = "滑動以合併"
 fix = "滑動以修復"
 switch_and_reboot = "滑動以切換並重新啟動"
 remove = "滑動以刪除"
+uninstall_magisk = "滑動以卸載 Magisk"
 
 [page]
 home = "主頁"

@@ -40,7 +40,7 @@
 | `lib.rs` | `system_slot_suffix` 等辅助 |
 | `skyward-vab/boot.rs` | 槽位启动/切换相关修正 |
 
-**目的：** MIX 4 用 `fstab.default`；recovery 固定在 B 槽、系统在 A 槽时，固件与密钥必须来自系统槽。
+**目的：** MIX 4 用 `fstab.default`；系统槽与 recovery 槽分离时，固件与密钥必须来自系统槽。
 
 ### 2.3 Binder / HIDL（`skyward-binder`）
 
@@ -50,31 +50,53 @@
 
 | 位置 | 内容 |
 |------|------|
-| `crates/skyward/src/magisk.rs` **（新）** | 读 `/data/adb` 版本与模块；`install_one_click(Channel)`：拷 boot_a → `boot_patch.sh` → `skyward_install::image::flash` 写回 |
+| `crates/skyward/src/magisk.rs` **（新）** | 双链路：`install_one_click` / `uninstall_one_click`；槽位探测（magiskboot）；`skyward_slot` 模块自动写入；`magisk.db` 预授权 shell |
 | `crates/skyward-net/src/magisk.rs` **（新）** | stable channel 版本检查 |
 | `crates/skyward-ui/src/app/magisk.rs` **（新）** | Magisk 页状态 |
-| `main.rs` | CLI：`magisk` 子命令（模块开关、`--check`、`--install`、`--install-alpha`） |
-| `ui.rs` / `skyward-ui` | Magisk 页、一键安装双通道、从 zip 重装 |
-| `locales/*.toml` | `one_click` / `one_click_alpha` 等 15 语 |
-| `devices/odin/magisk/` | Magisk **30.7** 稳定工具 |
-| `devices/odin/magisk-alpha/` | Magisk **Alpha 31100** 工具 |
+| `main.rs` | CLI：`magisk` 子命令（模块、`--check`、`--install`、`--install-alpha`、`--uninstall`） |
+| `ui.rs` / `skyward-ui` | Magisk 页、滑动确认、双通道安装/卸载 |
+| `locales/*.toml` | `one_click` / `one_click_alpha` / `uninstall_magisk` 等 15 语 |
+| `devices/odin/magisk/` | Magisk **30.7** + `magisk.db.template` |
+| `devices/odin/magisk-alpha/` | Magisk **Alpha 31100** |
 
-**槽位约定：** recovery 永远 B（Skyward），系统永远 A（Magisk）。一键安装写 **boot_a**（明确例外）。
+**双链路状态机：**
+
+| 状态 | boot_a | boot_b | 默认启动 | 进 recovery |
+|------|--------|--------|----------|-------------|
+| 装 Magisk | Magisk 系统 | Skyward | A 系统 | `skyward_slot` → `set_active(B)` |
+| 卸 Magisk | Skyward | Skyward | A Skyward | 无需切槽 |
+
+安装时写 `magisk.db`：shell(2000)/MMRL(10149) `policy=2`，`su_biometric=0`。
+
+### 2.4b 升级与保留 Skyward（recovery-as-boot 修复）
+
+| 文件 | 改动 |
+|------|------|
+| `skyward-install/src/image.rs` | 新增 `recovery_home(dir)`：有 `recovery_a/b` 用 `"recovery"`，否则 `"boot"` |
+| `skyward-install/src/upgrade.rs` | 在线更新写 `recovery_home`；boot 模式**只写已含 Skyward 的槽**，绝不覆盖系统 boot |
+| `skyward-install/src/keep.rs` | 系统 OTA 后保留：boot 模式**绝不写 next（新系统槽）**，只把 Skyward 写回非 next 的 recovery 槽 |
+
+**目的：** MIX 4 无 recovery 分区；上游写死 `recovery` 会导致在线更新/OTA 保留失败或盖掉系统。
 
 ### 2.5 触觉（`haptics.rs`、`waveform.rs`、`odin.toml`）
 
-- 点击波形：约 50ms，快起 → 平台 → 慢收，峰值归一化  
+- 点击波形：约 **50ms**，快起 → 平台 → 慢收，峰值归一化  
 - AW8697：打开马达时提升 `gain`/`vmax`  
 - `scale_samples = true`，强度进样本  
-- `strength = { lightest = 0.5, strongest = 1.0 }`
+- `strength = { lightest = 0.2, strongest = 1.0 }`（无级，不锁死下限）
 
 ### 2.6 WLAN（`wlan.rs`、`odin.toml`）
 
 - 密码持久化到 persist 分区  
 - 固件列表含 **`qca6490/amss.bin`**（缺则 `fs_ready` 后内核崩溃）  
 - cnss2 → `fs_ready` → `qca_cld3_wlan` 加载顺序  
+- CLI 连接后 DNS 落盘；UI `CheckMagisk`/`CheckSkyward` 可读；离线检查跳 Wi-Fi 页  
 
-### 2.7 其它
+### 2.7 充电（`odin.toml` + `main.rs`）
+
+- `[charging] input_current_limit = 500000`：启动时（及 3s 后）拉高 USB 输入电流，修复 recovery 下「插线不充」
+
+### 2.8 其它
 
 | 位置 | 内容 |
 |------|------|

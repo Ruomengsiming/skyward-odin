@@ -321,13 +321,28 @@ impl App {
                 let Some(module) = info.modules.get(index) else { return Vec::new() };
                 return vec![Effect::MagiskRemove(module.id.clone())];
             }
+            // Asking takes a network, which the WLAN page joins — as the
+            // system update's own check does.
             Action::CheckMagisk => {
+                if !self.state.online() {
+                    self.open(Screen::Wlan);
+                    return self.arrive_at(Screen::Wlan);
+                }
                 if matches!(self.state.magisk_check, MagiskCheck::Idle | MagiskCheck::Failed(_)) {
                     self.state.magisk_check = MagiskCheck::Asking;
                     return vec![Effect::CheckMagisk];
                 }
             }
-            Action::InstallMagisk(channel) => return vec![Effect::InstallMagisk(channel)],
+            Action::InstallMagisk(channel) => {
+                self.state.magisk_confirm = Some(MagiskConfirm::Install(channel));
+                self.state.confirm = 0.0;
+                self.refresh();
+            }
+            Action::UninstallMagisk => {
+                self.state.magisk_confirm = Some(MagiskConfirm::Uninstall);
+                self.state.confirm = 0.0;
+                self.refresh();
+            }
             Action::Type(cap) if self.screen() == Screen::Terminal => return self.term_typed(cap),
             Action::Type(cap) if self.screen() == Screen::Editor => self.edit_typed(cap),
             Action::Type(cap) => return self.type_key(cap, now),
@@ -891,6 +906,17 @@ impl App {
                     self.refresh();
                 }
             }
+            Confirm::Magisk => match self.state.magisk_confirm.take() {
+                Some(MagiskConfirm::Install(channel)) => {
+                    fx.push(Effect::InstallMagisk(channel));
+                    self.refresh();
+                }
+                Some(MagiskConfirm::Uninstall) => {
+                    fx.push(Effect::UninstallMagisk);
+                    self.refresh();
+                }
+                None => {}
+            },
         }
         fx
     }

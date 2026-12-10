@@ -2354,6 +2354,22 @@ impl Pages<'_> {
                 self.app.set_traffic(t);
             }
         }
+        // A join another process left up (`recovery wlan --keep`) is
+        // adopted when this screen's own thread has not seen one.
+        if !self.app.state.online()
+            && let Some(w) = wlan::load_state()
+        {
+            // The DNS that join gave goes into the servers this screen
+            // looks names up with: CheckMagisk and CheckSkyward ask with
+            // them, and an empty list answers "no DNS server" even online.
+            if let Some(skyward_net::wlan::Joined { stage: skyward_net::wlan::Stage::Connected(link), .. }) = &w.joined {
+                let mut servers = self.servers.lock().expect("the DNS servers are not held by a thread that panicked");
+                if servers.is_empty() {
+                    *servers = link.dns.clone();
+                }
+            }
+            self.app.set_wlan(w);
+        }
         let wlan_on = self.app.state.wlan.as_ref().is_some_and(|w| w.power == WlanPower::On);
         if self.app.screen() == Screen::Wlan && wlan_on && self.scanned_at.elapsed() >= SCAN_EVERY {
             self.scanned_at = Instant::now();
@@ -2775,6 +2791,18 @@ impl Pages<'_> {
             Effect::CheckSkyward => {
                 ensure!(self.skyward_checker.is_none(), "GitHub is being asked already");
                 let probe = cfg.wlan.as_ref().context("the phone's WLAN is not brought up")?.probe.clone();
+                // A join another process left may not have reached this
+                // screen's worker; the file it left still has the servers.
+                if self.servers.lock().expect("the DNS servers are not held by a thread that panicked").is_empty() {
+                    if let Ok(text) = std::fs::read_to_string(std::path::Path::new(skyward_sys::RUN).join("wlan-dns")) {
+                        let mut servers = self.servers.lock().expect("the DNS servers are not held by a thread that panicked");
+                        for line in text.lines() {
+                            if let Ok(ip) = line.trim().parse() {
+                                servers.push(ip);
+                            }
+                        }
+                    }
+                }
                 let task = updates::Task::CheckSkyward { probe, codename: cfg.device.codename.clone() };
                 self.skyward_checker = Some(updates::Worker::start(task, self.servers.clone())?);
             }
@@ -2783,6 +2811,18 @@ impl Pages<'_> {
                 let running = crate::magisk::installed().map(|i| i.version_code).unwrap_or(0);
                 // The same DNS the WLAN lease gave, not an empty list:
                 // an empty list answers "no DNS server" even online.
+                // A join another process left may not have reached this
+                // screen's worker; the file it left still has the servers.
+                if self.servers.lock().expect("the DNS servers are not held by a thread that panicked").is_empty() {
+                    if let Ok(text) = std::fs::read_to_string(std::path::Path::new(skyward_sys::RUN).join("wlan-dns")) {
+                        let mut servers = self.servers.lock().expect("the DNS servers are not held by a thread that panicked");
+                        for line in text.lines() {
+                            if let Ok(ip) = line.trim().parse() {
+                                servers.push(ip);
+                            }
+                        }
+                    }
+                }
                 let agent = skyward_net::http::agent(self.servers.clone());
                 let answer = skyward_net::magisk::ask(&agent, running).map(|n| skyward_ui::app::MagiskNewest {
                     version: n.version,
@@ -2803,18 +2843,37 @@ impl Pages<'_> {
             Effect::InstallMagisk(channel) => {
                 // Patching the system slot's boot takes a few seconds;
                 // the page says so through the toast when it is done.
+                // Errors stay on the page: an Err out of here would take
+                // the whole recovery UI down with it.
                 let which = match channel {
                     skyward_ui::MagiskChannel::Alpha => crate::magisk::Channel::Alpha,
                     skyward_ui::MagiskChannel::Stable => crate::magisk::Channel::Stable,
                 };
-                match crate::magisk::install_one_click(which) {
+                let outcome = std::panic::catch_unwind(|| crate::magisk::install_one_click(which))
+                    .unwrap_or_else(|_| Err(anyhow!("the install panicked")));
+                match outcome {
                     Ok(note) => {
-                        skyward_sys::kmsg(&format!("magisk install: {note}"))?;
+                        let _ = skyward_sys::kmsg(&format!("magisk install: {note}"));
                         self.app.magisk_installed(Ok(note), now);
                         self.app.magisk_read(read_magisk());
                     }
                     Err(e) => {
-                        skyward_sys::kmsg(&format!("magisk install failed: {e:#}"))?;
+                        let _ = skyward_sys::kmsg(&format!("magisk install failed: {e:#}"));
+                        self.app.magisk_installed(Err(format!("{e:#}")), now);
+                    }
+                }
+            }
+            Effect::UninstallMagisk => {
+                let outcome = std::panic::catch_unwind(|| crate::magisk::uninstall_one_click())
+                    .unwrap_or_else(|_| Err(anyhow!("the uninstall panicked")));
+                match outcome {
+                    Ok(note) => {
+                        let _ = skyward_sys::kmsg(&format!("magisk uninstall: {note}"));
+                        self.app.magisk_installed(Ok(note), now);
+                        self.app.magisk_read(read_magisk());
+                    }
+                    Err(e) => {
+                        let _ = skyward_sys::kmsg(&format!("magisk uninstall failed: {e:#}"));
                         self.app.magisk_installed(Err(format!("{e:#}")), now);
                     }
                 }

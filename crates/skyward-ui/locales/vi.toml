@@ -550,6 +550,7 @@ install_note = "Chon tep zip Magisk de cai dat. Tep nay va boot cua he thong va 
 reinstall = "Cài lại từ zip"
 one_click = "Cài đặt một chạm"
 one_click_alpha = "Cài đặt một chạm (alpha)"
+uninstall = "Gỡ cài đặt Magisk"
 new_version = "Có Magisk {version} mới hơn"
 
 [screenshot]
@@ -575,6 +576,7 @@ merge = "Trượt để hợp nhất"
 fix = "Trượt để sửa"
 switch_and_reboot = "Trượt để chuyển và khởi động lại"
 remove = "Trượt để gỡ"
+uninstall_magisk = "Vuốt để gỡ Magisk"
 
 [page]
 home = "Trang chủ"

@@ -16,6 +16,7 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::os::fd::RawFd;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -197,7 +198,9 @@ impl Drop for Worker {
 
 /// The supplicant running, and the address the network gave.
 struct Running {
-    child: Child,
+    /// The supplicant this thread started, or `None` when it adopted one
+    /// another process left up.
+    child: Option<Child>,
     control: Control,
     monitor: Control,
     mac: [u8; 6],
@@ -352,8 +355,37 @@ impl Station {
 
     fn start(&self) -> Result<Running> {
         bring_up(&self.cfg, &self.modules)?;
-        let mut child = start_supplicant(&self.cfg, self.libraries.as_deref())?;
         let socket = Path::new(HOME).join("sockets").join(&self.cfg.interface);
+        // Adopt a supplicant another process left up (`recovery wlan
+        // --keep`): a second one would take the network down with it.
+        if socket.exists() {
+            let existing = (|| -> Result<(Control, Control)> {
+                let control = Control::open(&socket)?;
+                ensure!(control.ask("PING")?.trim_end() == "PONG", "wpa_supplicant does not answer PING");
+                let monitor = Control::open(&socket)?;
+                monitor.attach()?;
+                Ok((control, monitor))
+            })();
+            if let Ok((control, monitor)) = existing {
+                if let Ok(mac) = iface::hardware_address(&self.cfg.interface) {
+                    return Ok(Running {
+                        child: None,
+                        control,
+                        monitor,
+                        mac,
+                        found: Vec::new(),
+                        lease: None,
+                        asking: None,
+                        asked: 0,
+                        probed: 0,
+                        retry_at: None,
+                        polled_at: Instant::now(),
+                        counted: None,
+                    });
+                }
+            }
+        }
+        let mut child = start_supplicant(&self.cfg, self.libraries.as_deref())?;
         let connected = (|| -> Result<(Control, Control)> {
             let control = Control::open(&socket)?;
             ensure!(control.ask("PING")?.trim_end() == "PONG", "wpa_supplicant does not answer PING");
@@ -370,7 +402,7 @@ impl Station {
         };
         let mac = iface::hardware_address(&self.cfg.interface)?;
         Ok(Running {
-            child,
+            child: Some(child),
             control,
             monitor,
             mac,
@@ -388,12 +420,19 @@ impl Station {
     fn off(&mut self) {
         self.unaddress();
         if let Some(mut r) = self.running.take() {
-            end(&mut r.child, Some(&r.control));
+            match r.child.take() {
+                Some(mut child) => end(&mut child, Some(&r.control)),
+                // Adopted from another process: only this screen's hold
+                // on it goes; TERMINATE would take the network the UI
+                // just adopted down with it.
+                None => {}
+            }
         }
         if let Err(e) = iface::set_up(&self.cfg.interface, false) {
             let _ = skyward_sys::kmsg(&format!("{e:#}"));
         }
         self.state = Wlan::default();
+        let _ = fs::remove_file(state_path());
     }
 
     /// The supplicant no longer answers: the WLAN is off, and why is said.
@@ -594,6 +633,19 @@ impl Station {
             self.cfg.interface, lease.address, lease.mask, lease.router, lease.seconds, lease.renew
         ));
         *self.servers.lock().expect("the DNS servers are not held by a thread that panicked") = lease.dns.clone();
+        // Left for other processes (recovery magisk --check) that cannot
+        // see this worker's memory.
+        let dns_file = std::path::Path::new(skyward_sys::RUN).join("wlan-dns");
+        let _ = std::fs::create_dir_all(skyward_sys::RUN);
+        let _ = std::fs::write(
+            &dns_file,
+            lease
+                .dns
+                .iter()
+                .map(|ip| ip.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
         let mut link = Link::new(&lease, r.mac);
         // An address kept keeps how far its network was found to reach; a
         // new one has it looked at.
@@ -604,12 +656,18 @@ impl Station {
         let look = link.reach.is_none().then(|| lease.dns.clone());
         r.lease = Some(Held { lease, at: Instant::now(), phase: 0 });
         if let Some(j) = &mut self.state.joined {
-            j.stage = Stage::Connected(link);
+            j.stage = Stage::Connected(link.clone());
+            save_state(j);
         }
         if let Some(dns) = look {
             self.probe(dns);
         }
         self.poll_link();
+        if let Some(Joined { stage: Stage::Connected(_), .. }) = &self.state.joined {
+            if let Some(j) = &self.state.joined {
+                save_state(j);
+            }
+        }
     }
 
     /// Look how far the network joined reaches, on a thread of its own, the
@@ -828,16 +886,25 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     if let Some(dir) = libraries {
         path.push(dir.to_string_lossy().into_owned());
     }
-    let mut child = Process::new(&cfg.supplicant)
-        .args(["-i", &cfg.interface, "-D", "nl80211", "-c"])
+    let mut cmd = Process::new(&cfg.supplicant);
+    cmd.args(["-i", &cfg.interface, "-D", "nl80211", "-c"])
         .arg(&settings)
         .env("LD_LIBRARY_PATH", path.join(":"))
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("start {}", cfg.supplicant))?;
+        .stderr(Stdio::null());
+    // Own session: `recovery wlan --keep` leaves the supplicant running
+    // after the command's process exits, so the UI can adopt it.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().with_context(|| format!("start {}", cfg.supplicant))?;
     let until = Instant::now() + SOCKET_WAIT;
     while !socket.exists() {
         if let Some(status) = child.try_wait().context("look at wpa_supplicant")? {
@@ -866,4 +933,84 @@ fn end(child: &mut Child, control: Option<&Control>) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Where a join that is up is left for the screen to adopt when its own
+/// thread did not see it — as after `recovery wlan --keep`.
+fn state_path() -> PathBuf {
+    Path::new(skyward_sys::RUN).join("wlan-joined")
+}
+
+/// Leave how the network stands, for whoever looks next.
+fn save_state(joined: &Joined) {
+    let Stage::Connected(link) = &joined.stage else { return };
+    let mut text = String::new();
+    text.push_str(&joined.name);
+    text.push('\n');
+    text.push_str(&link.address.to_string());
+    text.push('\n');
+    text.push_str(&link.mask.to_string());
+    text.push('\n');
+    text.push_str(&link.router.map(|r| r.to_string()).unwrap_or_default());
+    text.push('\n');
+    text.push_str(
+        &link
+            .dns
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    text.push('\n');
+    text.push_str(&link.mac);
+    text.push('\n');
+    text.push_str(&link.signal.to_string());
+    text.push('\n');
+    text.push_str(&link.frequency.to_string());
+    let _ = fs::create_dir_all(skyward_sys::RUN);
+    let _ = fs::write(state_path(), text);
+}
+
+/// A join left by another process, if the interface still holds it.
+pub fn load_state() -> Option<Wlan> {
+    let text = fs::read_to_string(state_path()).ok()?;
+    let mut lines = text.lines();
+    let name = lines.next()?.to_string();
+    let address: std::net::Ipv4Addr = lines.next()?.parse().ok()?;
+    let mask: std::net::Ipv4Addr = lines.next()?.parse().ok()?;
+    let router = lines.next().and_then(|s| s.parse().ok());
+    let dns = lines
+        .next()?
+        .split(',')
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    let mac = lines.next()?.to_string();
+    let signal: i32 = lines.next()?.parse().ok()?;
+    let frequency: u32 = lines.next()?.parse().ok()?;
+    // The interface must still be up; a leave tore the file away anyway.
+    if fs::read_to_string(format!("/sys/class/net/{}/operstate", "wlan0")).ok()?.trim() != "up" {
+        return None;
+    }
+    let link = Link {
+        address,
+        mask,
+        router,
+        dns,
+        signal,
+        frequency,
+        speed: None,
+        generation: None,
+        mac,
+        reach: Some(Reach::Online),
+    };
+    Some(Wlan {
+        power: Power::On,
+        networks: Vec::new(),
+        joined: Some(Joined {
+            ssid: name.as_bytes().to_vec(),
+            name,
+            security: Security::Psk,
+            stage: Stage::Connected(link),
+        }),
+    })
 }

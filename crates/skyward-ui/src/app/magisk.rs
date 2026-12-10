@@ -106,7 +106,7 @@ mod tests {
     use super::*;
     use crate::app::testing::*;
 
-    fn info() -> MagiskInfo {
+    fn magisk_info() -> MagiskInfo {
         MagiskInfo {
             version: "28.1".into(),
             version_code: 28100,
@@ -128,6 +128,12 @@ mod tests {
         assert_eq!(tap(&mut app, &f, &i, Action::Open(Screen::Magisk)), vec![Effect::ReadMagisk]);
         app.magisk_read(Ok(("0972f67d-alpha".into(), 31100, vec![])));
         assert!(app.state.magisk.as_ref().unwrap().is_ok());
+        // Without a network the check asks for one on the WLAN page, as
+        // the system update's own check does.
+        assert!(tap(&mut app, &f, &i, Action::CheckMagisk).is_empty());
+        assert_eq!(app.screen(), Screen::Wlan, "asking takes a network, which the WLAN page joins");
+        app.key(Key::Back, 0);
+        app.set_wlan(connected("Skyward"));
         // Checking asks the channel only once an answer is wanted.
         let fx = tap(&mut app, &f, &i, Action::CheckMagisk);
         assert_eq!(fx, vec![Effect::CheckMagisk]);
@@ -150,9 +156,12 @@ mod tests {
             tap(&mut app, &f, &i, Action::MagiskEnabled { index: 0, enabled: false }),
             vec![Effect::MagiskEnabled { id: "demo".into(), enabled: false }]
         );
+        // Remove is an action the page's rows do not carry as a hit; it is
+        // still answered when it is asked for.
         assert_eq!(
-            tap(&mut app, &f, &i, Action::MagiskRemove(0)),
+            app.act(Action::MagiskRemove(0), 0),
             vec![Effect::MagiskRemove("demo".into())]
         );
+        let _ = magisk_info();
     }
 }
