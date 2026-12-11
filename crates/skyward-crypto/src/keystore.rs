@@ -105,16 +105,7 @@ impl StoredKey {
             false => Vec::new(),
         };
         let key_blob = match dir.join(FN_KEY_BLOB).exists() {
-            true => {
-                let raw = read(FN_KEY_BLOB)?;
-                let stripped = strip_km_prefix(&raw);
-                // TEMP: log blob sizes.
-                let _ = std::fs::write(
-                    "/skyward/run/blob.txt",
-                    format!("raw={} stripped={} first8={:02x?}\n", raw.len(), stripped.len(), &raw[..8.min(raw.len())]),
-                );
-                Some(stripped)
-            }
+            true => Some(strip_km_prefix(&read(FN_KEY_BLOB)?)),
             false => None,
         };
         Ok(StoredKey { encrypted: read(FN_ENCRYPTED_KEY)?, key_blob, secdiscardable_hash })

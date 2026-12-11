@@ -5,8 +5,6 @@ use skyward_config::{ramdisk, DeviceConfig};
 use skyward_programs::secure::Started;
 use skyward_sys::{bcb, Power};
 use skyward_vab::SnapshotState;
-#[cfg(target_os = "android")]
-use std::fs;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "android")]
@@ -251,27 +249,6 @@ enum Cmd {
     Kmhidl {
         #[arg(long, default_value = "/metadata/vold/metadata_encryption/key")]
         key: PathBuf,
-        /// Hand the record to the key service exactly as the partition
-        /// holds it, without taking the wrapper off first, which says
-        /// whether the wrapper is the service's to take off or this
-        /// program's.
-        #[arg(long)]
-        raw: bool,
-        /// Say nothing to the secure world about the early boot or the lock
-        /// state before asking for the record, which says whether those two
-        /// calls are what the record then refuses to be read under.
-        #[arg(long)]
-        no_tell: bool,
-        /// Hand the service a record of nothing in particular, which says
-        /// whether its refusal is about this record's contents at all or
-        /// about something the service checks before it looks at them.
-        #[arg(long)]
-        junk: bool,
-        /// Open a decryption with no settings of its own, which says whether
-        /// a refusal comes from the settings this program sends or from the
-        /// key itself.
-        #[arg(long)]
-        noparams: bool,
     },
     /// Make a key with the secure world and read it back, which says
     /// whether the path to that world is open at all: a key made now owes
@@ -497,7 +474,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(target_os = "android")]
-        Cmd::Kmhidl { key, raw, no_tell, junk, noparams } => {
+        Cmd::Kmhidl { key } => {
             let (binder, hardware) = (skyward_binder::driver::Binder::open()?, skyward_binder::driver::Binder::hardware()?);
             // Which kind the phone describes, so it is clear which path the
             // data partition takes: the newer kind, where one is described,
@@ -512,44 +489,9 @@ fn main() -> Result<()> {
             };
             println!("the newer key service is {described}");
             let service = skyward_crypto::keymaster_hidl::KeymasterHidl::open(&hardware)?;
-            // TEMP: tell the secure world the device is unlocked and the
-            // early boot is over, which the recovery otherwise never does.
-            // The unlock is asked for first and with either reading of
-            // "password only", because saying the early boot is over first
-            // has been tried and is not what settles it. `no_tell` leaves
-            // the secure world exactly as the recovery found it, which says
-            // whether these calls are what the record then refuses under.
-            if !no_tell {
-                let mut unlocked = false;
-                for password_only in [false, true] {
-                    match service.device_locked(password_only) {
-                        Ok(()) => {
-                            println!("the secure world was told the device is unlocked (password only: {password_only})");
-                            unlocked = true;
-                            break;
-                        }
-                        Err(e) => println!("the secure world refused the unlock with password only {password_only}: {e:#}"),
-                    }
-                }
-                if !unlocked {
-                    println!("the device stays locked as far as the secure world is concerned");
-                }
-                match service.early_boot_ended() {
-                    Ok(()) => println!("the secure world was told the early boot is over"),
-                    Err(e) => println!("could not tell the secure world the early boot is over: {e:#}"),
-                }
-                match service.configure() {
-                    Ok(()) => println!("the secure world was told which build is running"),
-                    Err(e) => println!("the secure world would not take the build: {e:#}"),
-                }
-                // Nothing else is said to the secure world here. The phone's
-                // own keystore2 does not share its HMAC with the key service
-                // either, and doing so from here changed a refusal from
-                // INCOMPATIBLE_BLOCK_MODE into INVALID_KEY_BLOB, so the call
-                // surface is kept to what the phone actually uses: the early
-                // boot, and then the key operations themselves.
-            } else {
-                println!("nothing was said to the secure world about the early boot or the lock state");
+            match service.early_boot_ended() {
+                Ok(()) => println!("the secure world was told the early boot is over"),
+                Err(e) => println!("could not tell the secure world the early boot is over: {e:#}"),
             }
             // A call the service always answers, so it says whether a call
             // goes through at all before the harder ones are read.
@@ -559,30 +501,9 @@ fn main() -> Result<()> {
             }
             let stored = skyward_crypto::keystore::StoredKey::load(&key)?;
             let binding = stored.binding();
-            // What is handed to the key service: the record as the
-            // partition holds it when `raw` says so, and otherwise the
-            // record with the wrapper taken off, as the phone's own
-            // services take it off before they ask for it.
-            let record = if junk {
-                vec![0xAAu8; 216]
-            } else if raw {
-                let path = if key.is_dir() {
-                    key.join("keymaster_key_blob")
-                } else {
-                    key.clone()
-                };
-                fs::read(&path).with_context(|| format!("read {}", path.display()))?
-            } else {
-                stored.key_blob().context("this key is wrapped by a secret")?.to_vec()
-            };
+            let record = stored.key_blob().context("this key is wrapped by a secret")?.to_vec();
             println!("the key is bound to {} bytes: {binding:02x?}", binding.len());
             println!("its record is {} bytes", record.len());
-            if noparams {
-                match service.usable_plain(&record) {
-                    Ok(()) => println!("the secure world will use the record with no settings at all"),
-                    Err(e) => println!("with no settings at all the record is refused: {e:#}"),
-                }
-            }
             // Whether the key is one the service knows by what it is bound
             // to, or one bound to nothing at all: a record with no
             // application id of its own is refused for being given one, so
@@ -652,9 +573,6 @@ fn main() -> Result<()> {
                 match service.upgrade(&record, &binding, &[0; 12]) {
                     Ok(renewed) => {
                         println!("it renewed the key for the firmware running now: {} bytes", renewed.len());
-                        // TEMP: keep the renewed record, to write back over
-                        // the one on the partition the way the phone does.
-                        let _ = std::fs::write("/skyward/run/upgraded.bin", &renewed);
                         // What the renewed key is worth: whether it now opens
                         // a decryption at all, which the unrenewed one would not.
                         match service.usable(&renewed, &binding, &[]) {
@@ -676,10 +594,6 @@ fn main() -> Result<()> {
             match service.early_boot_ended() {
                 Ok(()) => println!("the secure world was told the early boot is over"),
                 Err(e) => println!("could not tell the secure world the early boot is over: {e:#}"),
-            }
-            match service.device_locked(false) {
-                Ok(()) => println!("the secure world was told the device is unlocked"),
-                Err(e) => println!("could not tell the secure world the device is unlocked: {e:#}"),
             }
             let app_id = app.as_bytes();
             let made = match service.generate(app_id) {

@@ -42,16 +42,10 @@ const ADD_RNG_ENTROPY: u32 = 5;
 /// without asking about any key it already has.
 const GENERATE_KEY: u32 = 6;
 const DELETE_KEY: u32 = 13;
-/// The first method of IKeymasterDevice, which tells the secure world which
-/// build is running. A dead end (opcode 0 is not a method either interface
-/// answers) but left in for reference.
-const CONFIGURE: u32 = 0;
 /// The @4.1 methods, after the nineteen @4.0 ones: what the booted system
 /// calls to tell the secure world the device is unlocked and that the
-/// early boot is over. The recovery calls neither, so the secure world
-/// still treats the device as locked and refuses a key the unlocked system
-/// made — which is what the recovery has to fix here.
-const DEVICE_LOCKED: u32 = 20;
+/// early boot is over. The recovery's key operations do not depend on
+/// them on this phone's service, which does not answer the first.
 const EARLY_BOOT_ENDED: u32 = 21;
 
 const PURPOSE_DECRYPT: i32 = 1;
@@ -233,18 +227,6 @@ fn gcm_params(m: &mut Message, app_id: &[u8], app_data: &[u8], nonce: &[u8]) {
     one(&mut array, &mut blobs, TAG_NONCE, UNION_INTEGER, 0, nonce);
 
     let count = array.len() / KEY_PARAMETER_BYTES;
-    // TEMP: dump params hex.
-    {
-        let stride = KEY_PARAMETER_BYTES;
-        let mut hex = String::new();
-        for (i, b) in array.iter().enumerate() {
-            if i % stride == 0 {
-                hex.push_str(&format!("\n  KP[{i}]: "));
-            }
-            hex.push_str(&format!("{b:02x} "));
-        }
-        let _ = std::fs::write("/skyward/run/kp.txt", format!("count={count} stride={stride}{hex}\n"));
-    }
     let bytes_at = m.keep(array.clone());
     let array_at = m.framed_bytes(bytes_at, count, array.len());
     for (offset, bytes) in blobs {
@@ -333,54 +315,6 @@ impl<'a> KeymasterHidl<'a> {
         Ok(KeymasterHidl { device })
     }
 
-    /// Tell the secure world which build is running: the installed system's
-    /// version and patch level, and the vendor partition's patch level. It
-    /// records the version a key was made under and refuses a key made under
-    /// a build newer than the one it is told of, so a recovery that never
-    /// told it refuses the keys the installed system made as a key it cannot
-    /// recognise. The values are read from the properties the recovery
-    /// adopted from the installed system.
-    pub fn configure(&self) -> Result<()> {
-        let os_version = prop_number("ro.build.version.sdk")?;
-        let os_patch = patch_level("ro.build.version.security_patch")?;
-        let vendor_patch = patch_level("ro.vendor.build.security_patch")?;
-        // The service registers as @4.1; the calls the service answers with
-        // an ErrorCode of its own (the key calls) carry the @4.0 token that
-        // begin() is defined under, but configure() is not answered there,
-        // so the @4.1 token is used for it.
-        let mut m = Message::call(HARDWARE_SERVICE);
-        m.u32(os_version as u32);
-        m.u32(os_patch as u32);
-        m.u32(vendor_patch as u32);
-        let reply = self
-            .device
-            .transact(CONFIGURE, &m)
-            .context("tell the secure world which build is running")?;
-        let raw = reply.bytes().to_vec();
-        // TEMP: keep the reply as it came, to read it by hand.
-        let mut dump = format!("configure({os_version}, {os_patch}, {vendor_patch}) raw reply {} bytes", raw.len());
-        append_hex(&mut dump, &raw, "CFG");
-        let _ = std::fs::write("/skyward/run/configure.txt", dump);
-        let outcome = (|| {
-            let mut read = Answer::new(&raw);
-            read.status().context("tell the secure world which build is running")?;
-            let error = read.i32().context("read what the service said of the build")?;
-            if error != 0 {
-                anyhow::bail!("the secure world refused the build with code {error}, {}", error_name(error));
-            }
-            Ok(())
-        })();
-        match &outcome {
-            Ok(()) => {
-                let _ = skyward_sys::kmsg(&format!("the secure world is told the build is {os_version} {os_patch} {vendor_patch}"));
-            }
-            Err(e) => {
-                let _ = skyward_sys::kmsg(&format!("the secure world would not take the build {os_version} {os_patch} {vendor_patch}: {e:#}"));
-            }
-        }
-        outcome
-    }
-
     /// Undo an AES-GCM encryption the key service did with `key_blob`. As
     /// with the newer kind, the plaintext only comes back when `app_id`
     /// is the one the key was made for, and a key guarded by a screen lock
@@ -413,32 +347,10 @@ impl<'a> KeymasterHidl<'a> {
     /// under an older build of the firmware is refused with a code of its
     /// own, which is read off the reply directly so the caller can renew it.
     fn begin(&self, key_blob: &[u8], app_id: &[u8], app_data: &[u8], nonce: &[u8], note: Option<&crate::token::Token>) -> Result<u64> {
-        self.begin_inner(key_blob, app_id, app_data, nonce, note, true)
-    }
-
-    /// Open a decryption with no settings of its own, which says whether a
-    /// refusal comes from the settings this program sends or from the key.
-    fn begin_plain(&self, key_blob: &[u8]) -> Result<u64> {
-        self.begin_inner(key_blob, &[], &[], &[0; NONCE_BYTES], None, false)
-    }
-
-    fn begin_inner(
-        &self,
-        key_blob: &[u8],
-        app_id: &[u8],
-        app_data: &[u8],
-        nonce: &[u8],
-        note: Option<&crate::token::Token>,
-        settings: bool,
-    ) -> Result<u64> {
         let mut m = Message::call(INTERFACE);
         m.u32(PURPOSE_DECRYPT as u32);
         m.bytes(key_blob);
-        if settings {
-            gcm_params(&mut m, app_id, app_data, nonce);
-        } else {
-            empty_params(&mut m);
-        }
+        gcm_params(&mut m, app_id, app_data, nonce);
         // A key guarded by the screen lock takes the note the secure world
         // wrote when the user answered it; one that is not guarded takes
         // nothing. Either way the service takes a token: an empty MAC
@@ -527,35 +439,11 @@ impl<'a> KeymasterHidl<'a> {
         m.bytes(key_blob);
         upgrade_params(&mut m, app_id)?;
         let reply = self.device.transact(UPGRADE_KEY, &m).context("renew the key")?;
-        // TEMP: keep the upgrade reply as it came.
-        {
-            let raw = reply.bytes();
-            let mut s = format!("raw reply {} bytes", raw.len());
-            append_hex(&mut s, raw, "UP");
-            let _ = std::fs::write("/skyward/run/upgrade.txt", s);
-        }
         let mut read = Answer::new(reply.bytes());
         read.status().context("renew the key")?;
         let error = read.i32().context("read what the service said of the renewal")?;
         if error != 0 {
             anyhow::bail!("the service refused the renewal with code {error}, {}", error_name(error));
-        }
-        // TEMP: read the frame the vector's own object points at, to see
-        // whether a renewed key is there and this program is reading the
-        // frame's two fields the wrong way round.
-        {
-            let raw = reply.bytes();
-            if raw.len() >= 48 {
-                let object = &raw[8..48];
-                let at = u64::from_le_bytes(object[8..16].try_into().expect("eight bytes"));
-                let length = u64::from_le_bytes(object[16..24].try_into().expect("eight bytes"));
-                let mut s = format!("object buffer={at:#x} length={length}\n");
-                if at != 0 && (16..=4096).contains(&length) {
-                    let header = unsafe { std::slice::from_raw_parts(at as *const u8, length as usize) };
-                    append_hex(&mut s, header, "FRM");
-                }
-                let _ = std::fs::write("/skyward/run/upframe.txt", s);
-            }
         }
         read.vector().context("read the renewed key").map(|b| b.to_vec())
     }
@@ -573,13 +461,6 @@ impl<'a> KeymasterHidl<'a> {
         m.bytes(client_id);
         m.bytes(&[]);
         let reply = self.device.transact(EXPORT_KEY, &m).context("export the key")?;
-        // TEMP: keep the export reply as it came.
-        {
-            let raw = reply.bytes();
-            let mut s = format!("raw reply {} bytes", raw.len());
-            append_hex(&mut s, raw, "EX");
-            let _ = std::fs::write("/skyward/run/export.txt", s);
-        }
         let mut read = Answer::new(reply.bytes());
         read.status().context("export the key")?;
         let error = read.i32().context("read what the service said of the export")?;
@@ -597,13 +478,6 @@ impl<'a> KeymasterHidl<'a> {
         self.abort(handle)
     }
 
-    /// Open and drop a decryption with no settings at all, which says
-    /// whether a refusal comes from the settings or from the key.
-    pub fn usable_plain(&self, key_blob: &[u8]) -> Result<()> {
-        let handle = self.begin_plain(key_blob)?;
-        self.abort(handle)
-    }
-
     /// A key of the same shape as the one the phone keeps for the data
     /// partition, made by the secure world now. Whether the secure world
     /// will make one at all says whether the path to it is open, and the
@@ -613,26 +487,13 @@ impl<'a> KeymasterHidl<'a> {
         let mut m = Message::call(INTERFACE);
         generate_params(&mut m, app_id);
         let reply = self.device.transact(GENERATE_KEY, &m).context("ask for a new key")?;
-        // TEMP: keep the reply as it came.
-        {
-            let raw = reply.bytes();
-            let mut s = format!("raw reply {} bytes", raw.len());
-            append_hex(&mut s, raw, "GEN");
-            let _ = std::fs::write("/skyward/run/gen.txt", s);
-        }
         let mut read = Answer::new(reply.bytes());
         read.status().context("ask for a new key")?;
         let error = read.i32().context("read what the service said of the new key")?;
         if error != 0 {
             anyhow::bail!("the service refused to make a key with code {error}, {}", error_name(error));
         }
-        let blob = read.vector().context("read the new key")?.to_vec();
-        // TEMP: keep the key itself, to compare its shape with the one
-        // the phone already holds for the data partition.
-        {
-            let _ = std::fs::write("/skyward/run/genkey.bin", &blob);
-        }
-        Ok(blob)
+        read.vector().context("read the new key").map(|b| b.to_vec())
     }
 
     /// What the key service says of a key's characteristics, with the whole
@@ -648,13 +509,6 @@ impl<'a> KeymasterHidl<'a> {
             .device
             .transact(GET_KEY_CHARACTERISTICS, &m)
             .context("ask what the new key may be used for")?;
-        // TEMP: keep the reply as it came, to read where the parameters sit.
-        {
-            let raw = reply.bytes();
-            let mut s = format!("raw reply {} bytes", raw.len());
-            append_hex(&mut s, raw, "KCR");
-            let _ = std::fs::write("/skyward/run/kc_raw.txt", s);
-        }
         Ok(reply.bytes().to_vec())
     }
 
@@ -699,11 +553,6 @@ impl<'a> KeymasterHidl<'a> {
             .transact(GET_HMAC_SHARING_PARAMETERS, &m)
             .context("ask for the hmac sharing parameters")?;
         let raw = reply.bytes();
-        {
-            let mut s = format!("raw reply {} bytes", raw.len());
-            append_hex(&mut s, raw, "HSP");
-            let _ = std::fs::write("/skyward/run/hsp.txt", s);
-        }
         let mut read = Answer::new(raw);
         read.status().context("ask for the hmac sharing parameters")?;
         let error = read.i32().context("read what the service said of the hmac parameters")?;
@@ -756,11 +605,6 @@ impl<'a> KeymasterHidl<'a> {
             .transact(COMPUTE_SHARED_HMAC, &m)
             .context("settle the shared hmac")?;
         let raw = reply.bytes();
-        {
-            let mut s = format!("raw reply {} bytes", raw.len());
-            append_hex(&mut s, raw, "CSH");
-            let _ = std::fs::write("/skyward/run/csh.txt", s);
-        }
         let mut read = Answer::new(raw);
         read.status().context("settle the shared hmac")?;
         let error = read.i32().context("read what the service said of the shared hmac")?;
@@ -811,52 +655,17 @@ impl<'a> KeymasterHidl<'a> {
             .transact(GET_KEY_CHARACTERISTICS, &m)
             .with_context(|| format!("ask what the key may be used for (code {GET_KEY_CHARACTERISTICS})"))?;
         let mut read = Answer::new(reply.bytes());
-        // TEMP: keep the reply as it came, whether or not it is readable.
-        {
-            let raw = reply.bytes();
-            let mut s = String::new();
-            append_hex(&mut s, raw, "RAW");
-            let _ = std::fs::write("/skyward/run/kc.txt", format!("raw reply {} bytes{s}\n", raw.len()));
-        }
         read.status().context("ask what the key may be used for")?;
         let error = read.i32().context("read what the service said of the key")?;
         if error != 0 {
             anyhow::bail!("the service refused the key with code {error}, {}", error_name(error));
         }
         let kc = read.structure().context("read the key's characteristics")?;
-        // TEMP: dump the characteristics and their parameter runs as they
-        // came, to read where the layout was not the one expected.
-        let mut dump = format!("characteristics {} bytes:", kc.len());
-        append_hex(&mut dump, kc, "KC");
-        let hardware = parameter_array(kc, 0, &mut dump).context("read the hardware-enforced characteristics")?;
-        let software = parameter_array(kc, 16, &mut dump).context("read the software-enforced characteristics")?;
-        let _ = std::fs::write("/skyward/run/kc.txt", dump);
+        let hardware = parameter_array(kc, 0).context("read the hardware-enforced characteristics")?;
+        let software = parameter_array(kc, 16).context("read the software-enforced characteristics")?;
         let mut out = hardware;
         out.extend(software);
         Ok(out)
-    }
-
-    /// Tell the secure world the device is unlocked, as the booted system
-    /// would. A key made while the device was unlocked is not usable until
-    /// the secure world is told the device is not locked; the recovery
-    /// never says it, so the secure world still thinks the device is
-    /// locked and refuses the key. The token is empty, as the interface
-    /// says a TEE implementation receives.
-    pub fn device_locked(&self, password_only: bool) -> Result<()> {
-        let mut m = Message::call(HARDWARE_SERVICE);
-        m.u32(password_only as u32);
-        verification_token(&mut m);
-        let reply = self
-            .device
-            .transact(DEVICE_LOCKED, &m)
-            .context("tell the secure world the device is unlocked")?;
-        let mut read = Answer::new(reply.bytes());
-        read.status().context("tell the secure world the device is unlocked")?;
-        let error = read.i32().context("read what the secure world said of the unlock")?;
-        if error != 0 {
-            anyhow::bail!("the secure world refused the unlock with code {error}, {}", error_name(error));
-        }
-        Ok(())
     }
 
     /// Say the early boot is over, which is the point where the device's
@@ -933,13 +742,6 @@ pub fn error_name(error: i32) -> &'static str {
     }
 }
 
-/// A system property as a number, as the recovery adopted it from the
-/// installed system.
-fn prop_number(name: &str) -> Result<i32> {
-    let value = skyward_sys::prop(name).with_context(|| format!("the recovery does not know {name}"))?;
-    value.parse::<i32>().with_context(|| format!("{name} = {value:?} is not a number"))
-}
-
 /// A patch level as the secure world numbers it: the year and month of a
 /// "YYYY-MM-DD" patch level as one number, so "2024-08-01" is 202408.
 /// The recovery carries no patch level of its own and adopts none, so an
@@ -967,22 +769,12 @@ fn os_version() -> Result<i32> {
     Ok(major * 10_000)
 }
 
-/// Append a run of bytes as hex, in rows, to `dump`, under `label`.
-fn append_hex(dump: &mut String, bytes: &[u8], label: &str) {
-    for (i, b) in bytes.iter().enumerate() {
-        if i % 16 == 0 {
-            dump.push_str(&format!("\n  {label}[{i:03x}]: "));
-        }
-        dump.push_str(&format!("{b:02x} "));
-    }
-}
-
 /// The parameters a vector at `offset` inside a characteristics struct
 /// holds. The far side lays the vector's elements out as one run, each as
 /// long as a key parameter is, with the tag at the start and the value that
 /// follows; a byte value travels as a pointer and length where the vector
 /// sits.
-fn parameter_array(layout: &[u8], offset: usize, dump: &mut String) -> Result<Vec<(i32, TagValue)>> {
+fn parameter_array(layout: &[u8], offset: usize) -> Result<Vec<(i32, TagValue)>> {
     if layout.len() < offset + VECTOR_FRAME {
         bail!("a characteristics struct of {} bytes has no vector at {offset}", layout.len());
     }
@@ -998,8 +790,6 @@ fn parameter_array(layout: &[u8], offset: usize, dump: &mut String) -> Result<Ve
     let blob_slot = KEY_PARAMETER_BLOB;
     let value_at = KEY_PARAMETER_VALUE;
     let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, count * stride) };
-    dump.push_str(&format!("\n  vec@{offset} has {count} parameters of {stride} bytes:"));
-    append_hex(dump, bytes, "PARAM");
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let kp = &bytes[i * stride..(i + 1) * stride];

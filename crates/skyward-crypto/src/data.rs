@@ -47,8 +47,6 @@ pub fn storage_key(service: &KeyService, entry: &Entry, encryption: &Encryption)
 fn hardware_key(service: &KeyService, dir: &Path, wrapped: bool) -> Result<Vec<u8>> {
     let stored = StoredKey::load(dir).with_context(|| format!("read the key in {}", dir.display()))?;
     let key = stored.unwrap(Unwrap::Hardware(service)).with_context(|| format!("unwrap the key in {}", dir.display()))?;
-    // TEMP: keep what came out of the wrapping, to see what form it is in.
-    let _ = std::fs::write("/skyward/run/storage_key.bin", &key);
     let _ = skyward_sys::kmsg(&format!("the key in {} unwraps to {} bytes", dir.display(), key.len()));
     match wrapped {
         true => service.ephemeral_storage_key(&key).with_context(|| format!("make the key in {} usable now", dir.display())),
