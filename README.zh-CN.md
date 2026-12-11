@@ -88,6 +88,7 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 
 | 机型 | 代号 | 测试的系统版本 |
 | --- | --- | --- |
+| 小米 MIX 4 | `odin` | OS1.0.8.0.UKMCNXM（Android 14） |
 | 小米 17 Ultra | `nezha` | OS4.0.4.0.XPACNXM（Android 17） |
 | 小米 13 Ultra | `ishtar` | OS3.0.308.0.WMACNXM（Android 16） |
 | REDMI K60 Pro | `socrates` | OS4.0.0.24.XMKCNXM（Android 17） |
@@ -118,6 +119,25 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 | 🚧 REDMI K100 Pro | `athens` | OS4.0.4.0.XPICNXM（Android 17） |
 | 🚧 REDMI K100 Pro Max | `songyuan` | OS4.0.4.0.XGNCNXM（Android 17） |
 
+## 本 fork 新增
+
+本 fork 包含小米 MIX 4（`odin`）的完整适配，并已在真机上端到端验证：
+
+- **Keymaster HIDL 机型的解密。** 上游 Skyward 只讲 KeyMint AIDL，即小米 13 /
+  REDMI K60 Pro 及之后机型的路径；更早的机型（小米 12 及之前，含 MIX 4）vendor
+  分区里仍是 Keymaster 4.1 HIDL，`keymaster_hidl.rs` 与 `keyservice.rs` 补上了
+  这条路，并按手机的 VINTF 清单自动二选一。DE 与 CE 在这条路上都能解开。
+- **Magisk 双槽链路。** MIX 4 没有 recovery 分区（recovery-as-boot）：boot_a
+  放带 Magisk 的系统，boot_b 放 Skyward。一键安装 / 卸载（稳定版与 Alpha 双通道，
+  `magisk.db` 预授权 shell）保持两槽一致；自带的 `skyward_slot` 模块在系统重启到
+  recovery 时把启动槽切到 boot_b。
+- **MIX 4 硬件适配**：WLAN 固件（`amss.bin` 等，缺了加载 Wi-Fi 会把内核打挂）、
+  AW8697 触觉、USB 充电电流修复、`fstab.default` 与 gatekeeper 服务接线。
+- **适配指南** [`docs/ADAPT_PROMPT.md`](docs/ADAPT_PROMPT.md)：探测优先的清单——
+  用户只给机型、插上 ADB，就能推出 `devices/<codename>.toml`；GKI 5.10+ 机型
+  优先 KernelSU（其余回退 Magisk），KeyMint 与 Keymaster HIDL 由 VINTF 清单判定，
+  并附完整功能点与验收清单。
+
 ## 安装 Skyward
 
 Skyward 需要已解锁的 bootloader。从 [Releases](https://github.com/kirklin/skyward/releases) 下载对应机型的 zip，每个文件都标有机型和代号，例如 Xiaomi 17 Ultra (nezha)。使用 `SHA256SUMS` 核对并解压之后，在手机处于 fastboot 模式的时候，把其中的镜像刷入当前运行槽位的 recovery 分区：
@@ -125,6 +145,15 @@ Skyward 需要已解锁的 bootloader。从 [Releases](https://github.com/kirkli
 ```sh
 unzip skyward-v0.5.2-nezha-OS4.0.4.0.XPACNXM.zip
 fastboot flash recovery skyward-v0.5.2-nezha-OS4.0.4.0.XPACNXM.img
+fastboot reboot recovery
+```
+
+小米 MIX 4（`odin`）没有 recovery 分区——Skyward 是完整的 boot 镜像，刷到
+**不跑系统**的那个槽（通常是 `boot_b`）：
+
+```sh
+fastboot flash boot_b skyward-odin.img
+fastboot set_active b
 fastboot reboot recovery
 ```
 

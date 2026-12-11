@@ -103,6 +103,7 @@ merged, super and the logical partitions in it are not flashed.
 
 | Device | Codename | Tested system version |
 | --- | --- | --- |
+| Xiaomi MIX 4 | `odin` | OS1.0.8.0.UKMCNXM (Android 14) |
 | Xiaomi 17 Ultra | `nezha` | OS4.0.4.0.XPACNXM (Android 17) |
 | Xiaomi 13 Ultra | `ishtar` | OS3.0.308.0.WMACNXM (Android 16) |
 | REDMI K60 Pro | `socrates` | OS4.0.0.24.XMKCNXM (Android 17) |
@@ -138,6 +139,31 @@ not been verified.
 | 🚧 REDMI K100 Pro | `athens` | OS4.0.4.0.XPICNXM (Android 17) |
 | 🚧 REDMI K100 Pro Max | `songyuan` | OS4.0.4.0.XGNCNXM (Android 17) |
 
+## What this fork adds
+
+This fork carries a complete adaptation of Skyward for Xiaomi MIX 4 (`odin`),
+tested end to end on the phone:
+
+- **Decryption on Keymaster HIDL phones.** Upstream Skyward speaks KeyMint AIDL
+  only, which phones from Xiaomi 13 / REDMI K60 Pro on ship. Older phones
+  (Xiaomi 12 and earlier, including MIX 4) still have Keymaster 4.1 HIDL in
+  their vendor partition; `keymaster_hidl.rs` and `keyservice.rs` add that path
+  and pick it from the phone's VINTF manifest automatically. DE and CE both
+  unlock on it.
+- **Magisk dual-slot chain.** MIX 4 has no recovery partition
+  (recovery-as-boot): boot_a holds the system with Magisk, boot_b holds
+  Skyward. One-click install and uninstall (stable and alpha channels, shell
+  pre-authorized in `magisk.db`) keep the pair consistent, and the bundled
+  `skyward_slot` module switches to boot_b when the system reboots to recovery.
+- **MIX 4 hardware bring-up**: WLAN firmware (`amss.bin` and the rest — without
+  them loading Wi-Fi panics the kernel), AW8697 haptics, the USB
+  input-current charging fix, `fstab.default` and the gatekeeper service.
+- **Adaptation guide**: [`docs/ADAPT_PROMPT.md`](docs/ADAPT_PROMPT.md) — a
+  probe-first checklist that turns a device model plus an ADB connection into a
+  `devices/<codename>.toml`: KernelSU on GKI 5.10+ phones (Magisk as the
+  fallback elsewhere), KeyMint vs Keymaster HIDL decided from the VINTF
+  manifest, and the full feature checklist with acceptance tests.
+
 ## Installing Skyward
 
 Skyward needs an unlocked bootloader. Download the zip for your phone from
@@ -149,6 +175,15 @@ the slot the phone runs from, with the phone in fastboot mode:
 ```sh
 unzip skyward-v0.5.2-nezha-OS4.0.4.0.XPACNXM.zip
 fastboot flash recovery skyward-v0.5.2-nezha-OS4.0.4.0.XPACNXM.img
+fastboot reboot recovery
+```
+
+Xiaomi MIX 4 (`odin`) has no recovery partition — Skyward is a whole boot
+image and goes to the slot that is not running the system (normally `boot_b`):
+
+```sh
+fastboot flash boot_b skyward-odin.img
+fastboot set_active b
 fastboot reboot recovery
 ```
 
