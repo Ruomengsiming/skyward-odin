@@ -9,10 +9,10 @@
 | 形态 | 可行 |
 |------|------|
 | 设备配置 + 工具 + 打包脚本（`devices/<codename>/`） | ✅ 本仓库模式 |
-| 含 stock boot + 系统 libs 的可刷镜像 | ⚠️ 必须每机自备 dump |
+| 含 stock boot + 系统 libs 的可刷镜像 | ⚠️ stock boot 每机自备；**odin 的 libs 已随仓库自带**（`devices/odin/libs/`），新机型需自采 |
 | 纯源码、无真机 dump 即可刷 | ❌ 做不到 |
 
-可启动镜像必须有该机的 **stock `boot.img`** 和 recovery 依赖的 **系统 `.so`**，二者因机型而异，不能当通用源码包正文。
+可启动镜像必须有该机的 **stock `boot.img`** 和 recovery 依赖的 **系统 `.so`**。二者因机型而异：odin 的 so 快照（20 个 AOSP 许可库）已经收进 `devices/odin/libs/`，其余机型仍要从该机系统里采集，不能当通用源码包正文。
 
 ---
 
@@ -21,6 +21,7 @@
 ```text
 devices/<codename>/
   <codename>.toml       # 设备描述（必须）
+  libs/                 # 系统 so 快照（建议随仓库自带，odin 已这样做）
   magisk/               # 可选：Magisk 稳定工具
   magisk-alpha/         # 可选：Magisk Alpha 工具
   pack/
@@ -64,9 +65,9 @@ devices/<codename>/
 cd /path/to/skyward
 cargo ndk -t arm64-v8a -P 30 build --release -p skyward
 
-# 2) 打包（需 stock boot + libs）
+# 2) 打包（libs 已随仓库自带，只需 stock boot）
 export SKYWARD_ODIN_STOCK=/path/to/boot.img
-export SKYWARD_ODIN_LIBS=/path/to/libs
+# 可选：SKYWARD_ODIN_LIBS 覆盖默认的 devices/odin/libs
 python devices/odin/pack/build.py
 # → out/skyward-odin.img
 
@@ -98,10 +99,10 @@ python devices/odin/pack/build.py
 
 ## 6. 自动出镜像
 
-见 `devices/odin/pack/build.py`。输入全部来自环境变量或本树路径；CI/本机脚本只需：
+见 `devices/odin/pack/build.py`。输入来自环境变量或本树路径；CI/本机脚本只需：
 
 1. `cargo ndk … build --release -p skyward`
-2. 设置 `SKYWARD_ODIN_STOCK` / `SKYWARD_ODIN_LIBS`
+2. 设置 `SKYWARD_ODIN_STOCK`（libs 默认用 `devices/odin/libs`，`SKYWARD_ODIN_LIBS` 可覆盖）
 3. `python devices/odin/pack/build.py`
 
 产物默认在 `out/skyward-odin.img`（已 gitignore）。

@@ -137,6 +137,9 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
   用户只给机型、插上 ADB，就能推出 `devices/<codename>.toml`；GKI 5.10+ 机型
   优先 KernelSU（其余回退 Magisk），KeyMint 与 Keymaster HIDL 由 VINTF 清单判定，
   并附完整功能点与验收清单。
+- **源码构建自包含**：解密与 Wi-Fi 依赖的 20 个系统 so 已收进
+  `devices/odin/libs/`（全部 AOSP 许可），clone 下来只需再提供一个 stock
+  `boot.img` 就能出镜像。
 
 ## 安装 Skyward
 
