@@ -163,6 +163,14 @@ tested end to end on the phone:
 - **MIX 4 hardware bring-up**: WLAN firmware (`amss.bin` and the rest — without
   them loading Wi-Fi panics the kernel), AW8697 haptics, the USB
   input-current charging fix, `fstab.default` and the gatekeeper service.
+- **Cellular data dial (code in place, awaiting the modem).**
+  `recovery cellular --apn ctnet [--pin X]`: the QRTR/QMI transport, the SIM's
+  PIN (where Xiaomi's SIM security protection lands), the WDS dial and the
+  dual-stack address are all written, and the transport plus the modem's node
+  are verified on the phone. **Not yet end-to-end**: the modem subsystem is
+  loaded by XBL with nothing in the recovery to start it, so it sits in
+  `OFFLINING` and UIM/WDS do not answer. The dial keeps its own DNS file and
+  route metric, so it never takes either from the WLAN.
 - **Adaptation guide**: [`docs/ADAPT_PROMPT.md`](docs/ADAPT_PROMPT.md) — a
   probe-first checklist that turns a device model plus an ADB connection into a
   `devices/<codename>.toml`: KernelSU on GKI 5.10+ phones (Magisk as the

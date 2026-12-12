@@ -91,6 +91,7 @@
 | 功能 | 说明 |
 |------|------|
 | Wi-Fi | 扫描/连接/保存密码（persist 分区）；隐藏网 auto-join；CLI `recovery wlan` |
+| 蜂窝数据 | `recovery cellular --apn ctnet [--pin X]`：QRTR/QMI 找 modem → 查 SIM/PIN → WDS 拨号 → 双栈地址。与 Wi-Fi 分开 DNS（`/run/cellular-dns`）与路由 metric（601），互不抢占。**待 modem 启动后端到端验证** |
 | 检查更新 | Magisk channel / 系统 update server；DNS 从 lease 落盘，CLI 与 UI 共享 |
 | USB | adb、MTP 文件传输 |
 | 触觉 | 见第三节 |
@@ -217,6 +218,7 @@
 | KernelSU | 本机 5.4 QGKI 不支持官方 KSU |
 | 纯源码适配包 | 需有机型 stock boot（odin 的 libs 已随仓库自带，新机型需自采），不能「零 dump」一键出包 |
 | 在线更新真机 OTA 全流程 | 代码已按 boot 路径改完，建议再完整回归一轮 |
+| 蜂窝拨号未端到端跑通 | modem 子系统由 XBL 加载，recovery 里没有触发其启动的机制（无 `modem-loader`，`unbind/bind` 重探测会撞 IRQ），停在 `OFFLINING`，UIM/WDS 不应答。QRTR 传输与节点发现已验证 |
 
 ---
 

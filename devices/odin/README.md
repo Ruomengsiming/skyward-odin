@@ -48,5 +48,10 @@ python devices/odin/pack/build.py
 - **WiFi：** 必须先就位 `amss.bin` 等固件，否则 `fs_ready` 后 panic
 - **Magisk：** UI/CLI 双通道一键安装写 `boot_a`
 - **触觉：** AW8697，`scale_samples`，打开时拉 gain/vmax
+- **蜂窝：** `recovery cellular --apn ctnet [--pin X]`；QRTR 用 `AF_QIPCRTR=42`
+  （bionic 里 43 是 `AF_SMC`），`sockaddr_qipcrtr` 的 `family` 后有 2 字节填充。
+  与 Wi-Fi 分开 DNS（`/run/cellular-dns`）和路由 metric（601），互不抢占。
+  **当前卡点：** modem 由 XBL 加载、recovery 无触发机制，子系统停在 `OFFLINING`，
+  UIM/WDS 不应答——需先让它完全起来（见 `docs/CHANGES.md` 2.7b）
 
 更完整的改动清单见 `docs/CHANGES.md`，适配方法见 `docs/ADAPTATION.md`。

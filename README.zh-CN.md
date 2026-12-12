@@ -133,6 +133,12 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
   recovery 时把启动槽切到 boot_b。
 - **MIX 4 硬件适配**：WLAN 固件（`amss.bin` 等，缺了加载 Wi-Fi 会把内核打挂）、
   AW8697 触觉、USB 充电电流修复、`fstab.default` 与 gatekeeper 服务接线。
+- **蜂窝数据拨号（代码就位，待 modem 启动）。** `recovery cellular --apn ctnet
+  [--pin X]`：QRTR/QMI 传输、SIM PIN 处理（小米「SIM 卡安全防护」落在这里）、
+  WDS 拨号与 IPv4/IPv6 双栈地址配置都已实现，QRTR 与 modem 节点发现在真机验证
+  通过；**尚未端到端跑通**——modem 子系统在 recovery 里由 XBL 加载、缺触发其启动的
+  机制，停在 `OFFLINING`，UIM/WDS 不应答。拨号与 Wi-Fi 分开 DNS 文件与路由 metric，
+  互不抢占。
 - **适配指南** [`docs/ADAPT_PROMPT.md`](docs/ADAPT_PROMPT.md)：探测优先的清单——
   用户只给机型、插上 ADB，就能推出 `devices/<codename>.toml`；GKI 5.10+ 机型
   优先 KernelSU（其余回退 Magisk），KeyMint 与 Keymaster HIDL 由 VINTF 清单判定，

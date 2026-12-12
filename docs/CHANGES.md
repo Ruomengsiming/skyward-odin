@@ -1,7 +1,7 @@
 # 相对官方 Skyward 的改动说明
 
-基线：`origin/main` @ `ab38ab3`（https://github.com/kirklin/skyward.git）  
-范围：本仓库工作区相对该提交的全部修改与新增。
+基线：`origin/main` @ `ab38ab3`（https://github.com/kirklin/skyward.git），已合并上游至 `99785c2`（v0.6.1 与 issue 模板之后）  
+范围：本仓库相对上述基线的全部修改与新增；上游自身的提交不在其列。
 
 ---
 
@@ -10,11 +10,11 @@
 | 类别 | 规模 | 说明 |
 |------|------|------|
 | 修改的已有文件 | ~50 | 见下表按模块 |
-| 新增源码文件 | 6 | Magisk / Keymaster HIDL 等 |
+| 新增源码文件 | 8 | Magisk / Keymaster HIDL / 蜂窝 QMI 等 |
 | 新增设备配置 | `devices/odin/` | MIX 4 (odin) 适配包 |
 | 语言包 | 15 | Magisk 双通道一键安装文案 |
 
-约 **+2256 / −170** 行（不含未跟踪的二进制工具与镜像）。
+约 **+3100 / −220** 行（不含未跟踪的二进制工具与镜像）。
 
 ---
 
@@ -95,6 +95,26 @@
 ### 2.7 充电（`odin.toml` + `main.rs`）
 
 - `[charging] input_current_limit = 500000`：启动时（及 3s 后）拉高 USB 输入电流，修复 recovery 下「插线不充」
+
+### 2.7b 蜂窝数据拨号（新功能）
+
+在 recovery 里把 SIM 卡的数据呼叫起来，让没有 Wi-Fi 时也能联网。
+
+| 文件 | 内容 |
+|------|------|
+| `skyward-net/src/qmi.rs` **（新）** | QRTR 传输与 QMI 报文：`AF_QIPCRTR` socket、事务匹配、服务客户端（`find_modem` 探测 modem 所在节点）。两处易错：Android bionic 的 `AF_QIPCRTR` 是 **42**（43 是 `AF_SMC`）；`sockaddr_qipcrtr` 的 `family` 后有 **2 字节对齐填充**，`node` 在偏移 4、`port` 在偏移 8 |
+| `skyward/src/cellular.rs` **（新）** | 拨号编排：发现 modem → 查 SIM（`QMI_UIM GetSIMStatus`）→ `PIN_REQUIRED` 时 `EnterPIN`（方案 3，小米「SIM 卡安全防护」落在这里）→ `QMI_WDS StartNetworkInterface` 拨号 → `GetCurrentSettings` 取地址 → 配到 rmnet 接口 |
+| `skyward-net/src/iface.rs` | 新增 `configure_metric`（带 metric 的默认路由）、`add_ipv6` / `add_ipv6_route`（rtnetlink——ioctl 只懂 IPv4） |
+| `skyward/src/main.rs` | CLI 子命令 `recovery cellular --apn ctnet [--pin X]` |
+| `devices/odin/odin.toml` | `[modem] reprobe` 段；`modules.load` 补上 rmnet 四模块（`rmnet_ctl`/`core`/`shs`/`offload`，须在 IPA 重探测之前加载） |
+
+**设计要点：**
+
+- **与 Wi-Fi 不打架**：cellular 的 DNS 写独立的 `/run/cellular-dns`，不覆盖 Wi-Fi 的 `/run/wlan-dns`；默认路由用 `rt_metric 601`（内核 `rt_metric` 是「metric 加一」），让 Wi-Fi 的路由在两者都在时保持优先；解析器两个文件都读，Wi-Fi 没有服务器时 cellular 的才被听到。
+- **IPv6**：`GetCurrentSettings` 的请求掩码发满 `u32::MAX` 一次取回双栈（原先声明 4 字节却只发 1 字节，等于什么都没请求，已修）；IPv6 用 TLV `0x25`（地址 + 前缀长度）/ `0x26`（网关）/ `0x27`（DNS），地址与默认路由经 rtnetlink 配置。
+- **SIM PIN（方案 3）**：`sim()` 读到 `PIN_REQUIRED` 时，用调用方传入的 PIN 走 `QMI_UIM EnterPIN`，等卡注册就绪再拨。方案 b（读 keystore 里存的 PIN 自动解锁）留作增强——实测 PIN 是 keystore 加密的（`PinStorage_longTerm_ua_key`，凭据门控），要另写 Keystore2 客户端。
+
+**真机验证状态：** QRTR 传输与 modem 节点发现在真机上已验证（node 5 的 DMS/NAS 有应答）；但 modem 子系统在 recovery 里卡在 `OFFLINING`（它由 XBL 加载，recovery 没有触发其启动的机制），UIM/WDS 尚不应答，拨号停在 WDS 一步。详见 `devices/odin/README.md`。
 
 ### 2.8 其它
 
