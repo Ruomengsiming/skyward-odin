@@ -6,6 +6,8 @@ pub mod http;
 #[cfg(target_os = "android")]
 pub mod iface;
 pub mod magisk;
+#[cfg(target_os = "android")]
+pub mod qmi;
 pub mod reach;
 pub mod release;
 pub mod supplicant;

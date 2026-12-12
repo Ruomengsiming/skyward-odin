@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "android")]
 mod backup;
 #[cfg(target_os = "android")]
+mod cellular;
+#[cfg(target_os = "android")]
 mod decrypt;
 #[cfg(target_os = "android")]
 mod filework;
@@ -133,6 +135,17 @@ enum Cmd {
         /// hidden when the scan does not show it.
         #[arg(long)]
         ssid: Option<String>,
+    },
+    /// Bring the cellular data call up: find the modem, mind the SIM's PIN,
+    /// dial the carrier's APN, and give the rmnet interface its address.
+    #[cfg(target_os = "android")]
+    Cellular {
+        /// The carrier's access point name.
+        #[arg(long, default_value = "ctnet")]
+        apn: String,
+        /// The SIM's PIN, when the card asks for one.
+        #[arg(long)]
+        pin: Option<String>,
     },
     /// Dump what the phone's programs logged, as the log page exports it.
     #[cfg(target_os = "android")]
@@ -337,6 +350,8 @@ fn main() -> Result<()> {
         }
         #[cfg(target_os = "android")]
         Cmd::Wlan { wait, keep, ssid } => wlan_cmd(wait, keep, ssid.as_deref()),
+        #[cfg(target_os = "android")]
+        Cmd::Cellular { apn, pin } => cellular_cmd(&apn, pin.as_deref()),
         #[cfg(target_os = "android")]
         Cmd::Logcat => {
             let bytes = ui::logcat_dump()?;
@@ -845,6 +860,14 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     for path in load_modules(cfg, &cfg.modules.load)? {
         skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
     }
+    // TODO(modem): re-probing the modem through unbind/bind fails with an
+    // IRQ conflict (the driver's remove does not free the proxy unvote
+    // IRQ), so it is off until another way to start it is found.
+    if let Some(modem) = &cfg.modem {
+        for device in &modem.reprobe {
+            skyward_sys::kmsg(&format!("modem subsystem {device} is left as the kernel left it"))?;
+        }
+    }
     setup_binder()?;
     if !cfg.owners.is_empty() {
         let handed = hand_over(&cfg.owners)?;
@@ -1148,6 +1171,26 @@ fn mount_firmware(partition: &str) -> Result<()> {
     std::fs::create_dir_all(shown).with_context(|| format!("make {}", shown.display()))?;
     skyward_block::mount::bind(&at, shown)?;
     skyward_sys::kmsg(&format!("{partition} is mounted on {}, shown at {}", at.display(), shown.display()))
+}
+
+/// Re-probe the subsystems the bootloader loads for the system but not for
+/// the recovery, now that the firmware they ask for is mounted. Their first
+/// PIL request failed because it came before the firmware was there; the
+/// unbind and bind make the driver probe again, ask again, and this time
+/// ueventd answers from the mounted firmware.
+#[cfg(target_os = "android")]
+fn reprobe_subsystems(devices: &[String]) -> Result<()> {
+    const DRIVER: &str = "/sys/bus/platform/drivers/subsys-pil-tz";
+    let unbind = format!("{DRIVER}/unbind");
+    let bind = format!("{DRIVER}/bind");
+    for device in devices {
+        // The first probe may have left the device bound; the unbind
+        // failing then is not an error.
+        let _ = std::fs::write(&unbind, device);
+        std::fs::write(&bind, device).with_context(|| format!("re-probe {device} through {DRIVER}"))?;
+        skyward_sys::kmsg(&format!("re-probed {device} so its firmware is asked for again"))?;
+    }
+    Ok(())
 }
 
 /// What the phone's own secure services read to tell the secure world which
@@ -1749,6 +1792,20 @@ fn wlan_cmd(wait_secs: u64, keep: bool, ssid: Option<&str>) -> Result<()> {
         }
         None => bail!("the WLAN told nothing in {wait_secs} seconds"),
     }
+}
+
+/// Bring the cellular data call up the way the page does: find the modem,
+/// mind the SIM's PIN when the card asks for one, dial the APN, and give
+/// the rmnet interface the address the modem hands back.
+#[cfg(target_os = "android")]
+fn cellular_cmd(apn: &str, pin: Option<&str>) -> Result<()> {
+    println!("apn={apn} dialing…");
+    let ifname = cellular::connect(apn, pin).map_err(|e| anyhow!("{e}"))?;
+    println!("connected on {ifname}");
+    let text = std::fs::read_to_string(format!("/sys/class/net/{ifname}/address"))
+        .unwrap_or_default();
+    println!("mac={}", text.trim());
+    Ok(())
 }
 
 fn modules(source: &str) -> Result<()> {

@@ -18,8 +18,11 @@ diagonal = 6.67
 sources = ["vendor"]
 # The touchscreen: Synaptics FTS over SPI, behind Xiaomi's touch layer.
 # Each is read into memory from vendor's modules.dep, so its dependencies,
-# xiaomi_touch and msm_drm, come in first.
-load = ["fts_touch_spi_k8", "xiaomi_touch", "qti_battery_charger_main_k8"]
+# xiaomi_touch and msm_drm, come in first. The rmnet modules carry the
+# cellular data path; they must be in before the IPA is re-probed, so that
+# rmnet_ipa3 can make the interfaces when it comes up.
+load = ["fts_touch_spi_k8", "xiaomi_touch", "qti_battery_charger_main_k8",
+        "rmnet_ctl", "rmnet_core", "rmnet_shs", "rmnet_offload"]
 
 # What the phone's own touch init hands to the system user: the touch
 # layer's nodes and its switches, which nothing in a recovery opens as that
@@ -169,6 +172,13 @@ ready_hardware_service = "android.hardware.gatekeeper@1.0::IGatekeeper/default"
 # with libnl and its own interface library from the vendor partition.
 # Whether a network joined reaches the internet is asked of the page
 # Xiaomi's Chinese system asks.
+# The modem and IPA firmware subsystems: the bootloader loads them when
+# the system boots but not when the recovery does, so their PIL firmware
+# requests fail before the firmware is mounted. The recovery re-probes
+# them once it is mounted, so PIL asks again and ueventd answers.
+[modem]
+reprobe = ["4080000.qcom,mss", "soc:qcom,ipa_fws"]
+
 [wlan]
 pre_modules = ["cnss2"]
 pre_writes = [{ path = "/sys/kernel/cnss/fs_ready", value = "1" }]

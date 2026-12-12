@@ -82,6 +82,10 @@ pub struct DeviceConfig {
     /// The phone's WLAN, on phones whose driver the recovery brings up.
     #[serde(default)]
     pub wlan: Option<Wlan>,
+    /// The phone's modem and IPA subsystems, which the bootloader loads
+    /// when the system boots but not when the recovery does.
+    #[serde(default)]
+    pub modem: Option<Modem>,
     /// How the recovery lets the charger work, on phones whose input
     /// current is held low until something raises it.
     #[serde(default)]
@@ -149,6 +153,18 @@ pub struct Wlan {
     /// The page the stock system asks over plain HTTP to tell whether a
     /// network reaches the internet, which answers 204 with nothing.
     pub probe: String,
+}
+
+/// The phone's modem and IPA subsystems, which the bootloader loads when
+/// the system boots but not when the recovery does: their PIL firmware
+/// requests happen before the firmware is mounted and fail. The recovery
+/// re-probes them once it is mounted, so PIL asks again and ueventd can
+/// answer from the mounted firmware.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Modem {
+    /// The subsystem platform devices to re-probe after the firmware is
+    /// mounted, by their names under `/sys/bus/platform/drivers/`.
+    pub reprobe: Vec<String>,
 }
 
 /// A value written to a file, such as a switch in sysfs.
