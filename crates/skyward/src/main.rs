@@ -32,6 +32,8 @@ mod pty;
 mod readings;
 #[cfg(target_os = "android")]
 mod relabel;
+#[cfg(any(target_os = "android", test))]
+mod reset;
 #[cfg(target_os = "android")]
 mod secure;
 #[cfg(target_os = "android")]
@@ -743,7 +745,9 @@ fn main() -> Result<()> {
                 Ok(steps) => programs.extend(keys::programs(&steps)),
                 Err(e) => eprintln!("the programs of the phone's keys are not known: {e:#}"),
             }
-            ui::run(&cfg, &programs, &font, &mono, bcb::Request::default(), start, dump.as_deref())
+            let kept = settings::read()?;
+            skyward_sys::usb::set_adb(kept.adb());
+            ui::run(&cfg, &programs, &font, &mono, kept, bcb::Request::default(), start, dump.as_deref())
         }
     }
 }
@@ -1242,10 +1246,10 @@ fn adopt_installed_version(props: &std::collections::HashMap<String, String>) ->
 }
 
 /// The recovery service. Its own folder is made and its log kept there from
-/// the start, and adb comes up first so a failure later on can be
-/// inspected, file transfer joining it
-/// once the screen starts; then the boot request in misc is read. A
-/// request whose work
+/// the start. The settings kept are read next, for whether adb is on, and
+/// where it is adb comes up before anything else, so a failure later on
+/// can be inspected; file transfer joins the port once the screen starts.
+/// Then the boot request in misc is read. A request whose work
 /// goes on stays in misc until the work is done; any other is cleared at
 /// once, so that any reboot from here boots the system. Failures go to the
 /// kernel log and still end the process, which init then starts again.
@@ -1258,28 +1262,22 @@ fn recovery() -> Result<()> {
         std::fs::set_permissions(skyward_sys::RUN, std::fs::Permissions::from_mode(0o755))
             .with_context(|| format!("open {} to the recovery's other users", skyward_sys::RUN))?;
         skyward_sys::keep_log(Path::new(skyward_sys::LOG))?;
+        // adb is on unless its switch was turned off: with no settings kept,
+        // or none that can be read, a computer can still look into the
+        // phone. Turned off, adbd is never started, as init starts it only
+        // for a port that offers adb.
+        #[cfg(target_os = "android")]
+        let kept = settings::read()?;
+        #[cfg(target_os = "android")]
+        skyward_sys::usb::set_adb(kept.adb());
+        let rest = skyward_sys::usb::resting();
         // A recovery that ended with a function of its own in the port took
         // the port with it; going through "none" takes that function off.
-        // The port does not always go to none in time, and a recovery that
-        // gave up here would be started again and again with the port still
-        // held, leaving adb unreachable: the failure is logged and the
-        // recovery goes on, asking for adb as it does.
-        if skyward_sys::prop("sys.usb.state").is_some_and(|s| s != "adb") {
-            if let Err(e) = skyward_sys::usb::set("none", std::time::Duration::from_secs(5)) {
-                skyward_sys::kmsg(&format!("the port did not go to none: {e:#}"))?;
-            }
+        if skyward_sys::prop("sys.usb.state").is_some_and(|s| s != rest) {
+            skyward_sys::usb::set("none", std::time::Duration::from_secs(5))?;
         }
-        skyward_sys::set_prop("sys.usb.config", "adb")?;
-        // Ask for adb, and ask again through none until the port answers:
-        // its rules run once adbd has written the descriptors the function
-        // is made of, which a port held from an earlier run does not always
-        // let happen at once.
-        for _ in 0..2 {
-            if usb_ready(std::time::Duration::from_secs(2)) {
-                break;
-            }
-            let _ = skyward_sys::usb::set("none", std::time::Duration::from_secs(3));
-            skyward_sys::set_prop("sys.usb.config", "adb")?;
+        if rest != "none" {
+            skyward_sys::set_prop("sys.usb.config", rest)?;
         }
         let misc = bcb::misc();
         let message = bcb::read(&misc)?;
@@ -1319,7 +1317,8 @@ fn recovery() -> Result<()> {
         }
         // The kernel starts the clock from the RTC, days after 1970 on these
         // phones; the screen and the files written still work without the
-        // real time, so a failure goes to the kernel log.
+        // real time, so a failure goes to the kernel log. The WLAN sets it
+        // again from the first network that reaches the internet.
         #[cfg(target_os = "android")]
         match skyward_sys::clock::set_from_rtc() {
             Ok(ms) => skyward_sys::kmsg(&format!("clock set to {} ms from the RTC and persist", ms))?,
@@ -1411,7 +1410,7 @@ fn recovery() -> Result<()> {
                 });
             }
             let root = Path::new("/");
-            ui::run(&cfg, &programs, &root.join(ramdisk::FONT), &root.join(ramdisk::MONO), request, Screen::Home, None)
+            ui::run(&cfg, &programs, &root.join(ramdisk::FONT), &root.join(ramdisk::MONO), kept, request, Screen::Home, None)
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -1460,15 +1459,15 @@ fn info(config: &str) -> Result<()> {
     let i = skyward_info::collect(&cfg)?;
     println!("model         = {} ({})", i.model, i.codename);
     println!("soc           = {:?}", i.soc);
-    println!("cpu           = {} cores, max {:?} kHz", i.cpu.cores, i.cpu.max_khz);
-    println!("ram           = {} KiB", i.ram_kib);
+    println!("cpu           = {:?}", i.cpu);
+    println!("ram           = {:?} KiB", i.ram_kib);
     println!("panel         = {:?}", i.panel);
     println!("screen        = {:?} in", i.screen);
     println!("os_version    = {:?}", i.os_version);
     println!("android       = {:?}", i.android);
     println!("patch         = {:?}", i.security_patch);
-    println!("kernel        = {}", i.kernel);
-    println!("storage       = {} bytes, free {:?}", i.storage.total, i.storage.free);
+    println!("kernel        = {:?}", i.kernel);
+    println!("storage       = {:?}", i.storage);
     println!("battery       = {:?}", i.battery);
     println!("boot          = {:?}", i.boot);
     println!("recovery      = {}", skyward_info::VERSION);

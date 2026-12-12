@@ -10,6 +10,8 @@ pub mod magisk;
 pub mod qmi;
 pub mod reach;
 pub mod release;
+pub mod saved;
+pub mod sntp;
 pub mod supplicant;
 pub mod wlan;
 
