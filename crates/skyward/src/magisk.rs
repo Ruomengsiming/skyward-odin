@@ -349,7 +349,8 @@ pub fn install_one_click(channel: Channel) -> Result<String> {
     fs::create_dir_all(work).with_context(|| format!("make {}", work.display()))?;
 
     // Find a stock system boot: the saved copy, or whichever slot still has one.
-    let mut stock_src: Option<PathBuf> = None;
+    // Every branch below assigns it, and the last bails, so it is set by here.
+    let stock_src: Option<PathBuf>;
     if Path::new(STOCK_BOOT).is_file() {
         stock_src = Some(PathBuf::from(STOCK_BOOT));
         notes.push("using saved stock system boot".into());

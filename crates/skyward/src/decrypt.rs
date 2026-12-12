@@ -5,7 +5,7 @@
 use anyhow::{Context, Result};
 use skyward_binder::driver::Binder;
 use skyward_crypto::data::{self, Closed, Opening};
-use skyward_crypto::keymint::KeyMint;
+use skyward_crypto::keyservice::KeyService;
 use skyward_crypto::refused::Refused;
 use skyward_sys::worker::Worker;
 use std::fs;
@@ -74,8 +74,8 @@ impl Decryptor {
 /// those of `user` did not open.
 fn unlock(closed: &[Closed], user: u32, credential: &[u8]) -> Result<Vec<Closed>, NotOpened> {
     let done = (|| {
-        let binder = Binder::open()?;
-        let service = KeyMint::open(&binder)?;
+        let (binder, hardware) = (Binder::open()?, Binder::hardware()?);
+        let service = KeyService::open(&binder, &hardware)?;
         data::unlock(&service, closed, user, credential)
     })();
     done.map_err(|e| match Refused::told_by(&e) {

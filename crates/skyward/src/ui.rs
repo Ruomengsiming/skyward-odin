@@ -1243,7 +1243,7 @@ fn read_magisk() -> Result<(String, i64, Vec<skyward_ui::app::MagiskModule>), St
 }
 
 /// The installed system, as the update server is told of it.
-fn installed(cfg: &DeviceConfig, info: &skyward_info::DeviceInfo) -> Result<Installed> {
+fn installed(cfg: &DeviceConfig, _info: &skyward_info::DeviceInfo) -> Result<Installed> {
     // The recovery runs from its own slot; the system whose build the
     // server is told of is the other one's, whose partitions are the
     // ones mounted under /mnt/system and /vendor.
@@ -2044,7 +2044,7 @@ impl<'a> Pages<'a> {
             let due = self.version_retry.map_or(true, |at| now >= at + 5_000);
             if due {
                 self.version_retry = Some(now);
-                match read_details(self.cfg, &mut self.info, &mut self.unread.details) {
+                match read_details(self.cfg, &mut self.info, &mut self.unread.details, &mut self.app) {
                     Ok(()) => {
                         let _ = skyward_sys::kmsg(&format!(
                             "version retry: os_version={:?}",
@@ -2634,7 +2634,7 @@ impl Pages<'_> {
                     *servers = link.dns.clone();
                 }
             }
-            self.app.set_wlan(w);
+            self.app.set_wlan(w, now);
         }
         let wlan_on = self.app.state.wlan.as_ref().is_some_and(|w| w.power == WlanPower::On);
         if self.app.screen() == Screen::Wlan && wlan_on && self.scanned_at.elapsed() >= SCAN_EVERY {
@@ -3100,6 +3100,12 @@ impl Pages<'_> {
                 wlan_worker(&self.wlan)?.send(wlan::Command::Scan);
             }
             Effect::JoinWlan { ssid, name, security, password, hidden } => {
+                // A password given for a network is kept, so that joining
+                // it again does not ask for it again; the auto-join reads
+                // what is kept here on the next scan.
+                if !password.0.is_empty() {
+                    let _ = wlan::remember_password(&ssid, &password.0);
+                }
                 wlan_worker(&self.wlan)?.send(wlan::Command::Join { ssid, name, security, password: password.0, hidden })
             }
             Effect::LeaveWlan => wlan_worker(&self.wlan)?.send(wlan::Command::Leave),

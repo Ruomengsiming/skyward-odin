@@ -18,8 +18,6 @@ pub mod keymaster_hidl;
 pub mod keymint;
 #[cfg(target_os = "android")]
 pub mod keyservice;
-#[cfg(target_os = "android")]
-pub mod keystore2;
 
 #[cfg(target_os = "android")]
 impl keystore::Decryptor for keymint::KeyMint<'_> {

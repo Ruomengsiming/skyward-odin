@@ -233,7 +233,7 @@ pub fn start_directories() -> Result<()> {
             anyhow::ensure!(start.elapsed() < READY, "{service} does not run {} ms after it was asked for", READY.as_millis());
             std::thread::sleep(Duration::from_millis(20));
         }
-        skyward_sys::kmsg(&format!("{service} runs, and the services the phone describes can register with it"));
+        let _ = skyward_sys::kmsg(&format!("{service} runs, and the services the phone describes can register with it"));
     }
     Ok(())
 }

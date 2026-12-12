@@ -47,7 +47,6 @@ const WIFI: u32 = 1010;
 /// line as the network's name in hex, a tab and then the password, on the
 /// phone's persist partition so that they outlive the recovery's own
 /// memory.
-const SAVED: &str = "/skyward/persist/skyward-wifi";
 
 /// The persist partition, mounted where it can be written.
 fn persist() -> Result<PathBuf> {
@@ -603,8 +602,9 @@ impl Station {
             return;
         };
         let Some(password) = saved.get(&ssid).cloned() else { return };
+        let record = Saved { ssid: ssid.clone(), security, password: Secret(password), hidden };
         let mut joined = Joined { ssid, name, security, stage: Stage::Joining };
-        if let Err(e) = self.join(&joined, &password) {
+        if let Err(e) = self.join(&record) {
             let _ = skyward_sys::kmsg(&format!("auto-joining {} failed: {e:#}", joined.name));
             joined.stage = Stage::Failed;
         } else {

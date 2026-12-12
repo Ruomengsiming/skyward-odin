@@ -1107,19 +1107,6 @@ const FIRMWARE_SHOWN: &str = "/firmware";
 /// world's apps look for theirs, and show it where the recovery's ueventd
 /// looks for the rest. Both stay when the recovery service starts again.
 #[cfg(target_os = "android")]
-/// Whether the port is offering adb, which its rules set once adbd has
-/// written the descriptors the function is made of. File transfer joining
-/// later makes it mtp,adb, which offers adb as well.
-#[cfg(target_os = "android")]
-fn usb_ready(until: std::time::Duration) -> bool {
-    let ready = || matches!(skyward_sys::prop("sys.usb.state").as_deref(), Some("adb") | Some("mtp,adb"));
-    let start = std::time::Instant::now();
-    while !ready() && start.elapsed() < until {
-        std::thread::sleep(std::time::Duration::from_millis(150));
-    }
-    ready()
-}
-
 /// Raise every USB `input_current_limit` under the platform the charger
 /// sits on, to `want` microamps. The value the driver had is returned.
 /// A phone whose charger leaves the limit at a floor that only covers the
@@ -1175,26 +1162,6 @@ fn mount_firmware(partition: &str) -> Result<()> {
     std::fs::create_dir_all(shown).with_context(|| format!("make {}", shown.display()))?;
     skyward_block::mount::bind(&at, shown)?;
     skyward_sys::kmsg(&format!("{partition} is mounted on {}, shown at {}", at.display(), shown.display()))
-}
-
-/// Re-probe the subsystems the bootloader loads for the system but not for
-/// the recovery, now that the firmware they ask for is mounted. Their first
-/// PIL request failed because it came before the firmware was there; the
-/// unbind and bind make the driver probe again, ask again, and this time
-/// ueventd answers from the mounted firmware.
-#[cfg(target_os = "android")]
-fn reprobe_subsystems(devices: &[String]) -> Result<()> {
-    const DRIVER: &str = "/sys/bus/platform/drivers/subsys-pil-tz";
-    let unbind = format!("{DRIVER}/unbind");
-    let bind = format!("{DRIVER}/bind");
-    for device in devices {
-        // The first probe may have left the device bound; the unbind
-        // failing then is not an error.
-        let _ = std::fs::write(&unbind, device);
-        std::fs::write(&bind, device).with_context(|| format!("re-probe {device} through {DRIVER}"))?;
-        skyward_sys::kmsg(&format!("re-probed {device} so its firmware is asked for again"))?;
-    }
-    Ok(())
 }
 
 /// What the phone's own secure services read to tell the secure world which
@@ -1737,13 +1704,14 @@ fn wlan_cmd(wait_secs: u64, keep: bool, ssid: Option<&str>) -> Result<()> {
             name: name.to_string(),
             security: skyward_net::supplicant::Security::Psk,
             password,
+            hidden: false,
         });
     }
     let until = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
     let mut last = None;
     while std::time::Instant::now() < until {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        if let (Some(w), _) = worker.told() {
+        if let Some(w) = worker.told().wlan {
             last = Some(w);
         }
         if let Some(w) = &last {

@@ -598,9 +598,9 @@ impl App {
                 // network that hides its name is given again here, fills
                 // the field so that it need not be typed a second time.
                 if field == Field::Password
-                    && let Some(password) = self.state.saved.get(name.as_bytes()).cloned()
+                    && let Some(saved) = self.state.saved.get(name.as_bytes()).cloned()
                 {
-                    self.state.password = password;
+                    self.state.password = saved.password.0.clone().into();
                 }
                 self.refresh();
             }
@@ -867,12 +867,6 @@ impl App {
                                 true => Secret(self.state.password.take()),
                                 false => Secret::default(),
                             };
-                            // Kept here too, so that adding this network
-                            // again does not ask for its password again.
-                            if !typed.is_empty() {
-                                self.state.saved.insert(name.clone().into_bytes(), typed.clone());
-                            }
-                            let password = Secret(typed);
                             let mut fx = self.back(now);
                             fx.push(self.join_wlan(name.clone().into_bytes(), name, security, password, false));
                             return fx;

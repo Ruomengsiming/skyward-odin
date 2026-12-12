@@ -52,7 +52,6 @@ const PURPOSE_DECRYPT: i32 = 1;
 const ALGORITHM_AES: i32 = 32;
 const BLOCK_MODE_GCM: i32 = 32;
 const KEY_SIZE_256: i32 = 256;
-const HARDWARE_TYPE_TEE: i32 = 1;
 
 /// The settings a key is asked for with, as this kind numbers them.
 const TAG_PURPOSE: i32 = 536_870_913;
@@ -66,7 +65,6 @@ const TAG_NO_AUTH_REQUIRED: i32 = 1_879_048_695;
 /// resistance, and a key asked for the same way is refused here with
 /// ROLLBACK_RESISTANCE_UNAVAILABLE (-67), so the constant is kept for
 /// reading that refusal rather than used to make a key with.
-const TAG_ROLLBACK_RESISTANCE: i32 = 1_879_048_495;
 pub const TAG_APPLICATION_ID: i32 = -1_879_047_591;
 
 /// Which field of the union that holds a setting's value the value sits in,
@@ -198,7 +196,7 @@ fn gcm_params(m: &mut Message, app_id: &[u8], app_data: &[u8], nonce: &[u8]) {
     let mut array = Vec::new();
     let mut blobs: Vec<(usize, Vec<u8>)> = Vec::new();
 
-    let mut one = |array: &mut Vec<u8>, blobs: &mut Vec<(usize, Vec<u8>)>, tag: i32, variant: u32, value: u64, bytes: &[u8]| {
+    let one = |array: &mut Vec<u8>, blobs: &mut Vec<(usize, Vec<u8>)>, tag: i32, variant: u32, value: u64, bytes: &[u8]| {
         let index = array.len() / KEY_PARAMETER_BYTES;
         write_parameter(array, tag, variant, value, bytes);
         // Every parameter's byte vector gets an object, even an empty one:
@@ -241,12 +239,12 @@ fn gcm_params(m: &mut Message, app_id: &[u8], app_data: &[u8], nonce: &[u8]) {
 fn upgrade_params(m: &mut Message, app_id: &[u8]) -> Result<()> {
     let mut array = Vec::new();
     let mut blobs: Vec<(usize, Vec<u8>)> = Vec::new();
-    let mut one = |array: &mut Vec<u8>, blobs: &mut Vec<(usize, Vec<u8>)>, tag: i32, bytes: &[u8]| {
+    let one = |array: &mut Vec<u8>, blobs: &mut Vec<(usize, Vec<u8>)>, tag: i32, bytes: &[u8]| {
         let index = array.len() / KEY_PARAMETER_BYTES;
         write_parameter(array, tag, UNION_INTEGER, 0, bytes);
         blobs.push((parameter_blob_offset(index), bytes.to_vec()));
     };
-    let mut number = |array: &mut Vec<u8>, blobs: &mut Vec<(usize, Vec<u8>)>, tag: i32, value: i32| {
+    let number = |array: &mut Vec<u8>, blobs: &mut Vec<(usize, Vec<u8>)>, tag: i32, value: i32| {
         let index = array.len() / KEY_PARAMETER_BYTES;
         write_parameter(array, tag, UNION_INTEGER, value as u64, &[]);
         blobs.push((parameter_blob_offset(index), Vec::new()));
@@ -278,7 +276,7 @@ fn upgrade_params(m: &mut Message, app_id: &[u8]) -> Result<()> {
 fn generate_params(m: &mut Message, app_id: &[u8]) {
     let mut array = Vec::new();
     let mut blobs: Vec<(usize, Vec<u8>)> = Vec::new();
-    let mut one = |array: &mut Vec<u8>, blobs: &mut Vec<(usize, Vec<u8>)>, tag: i32, variant: u32, value: u64, bytes: &[u8]| {
+    let one = |array: &mut Vec<u8>, blobs: &mut Vec<(usize, Vec<u8>)>, tag: i32, variant: u32, value: u64, bytes: &[u8]| {
         let index = array.len() / KEY_PARAMETER_BYTES;
         write_parameter(array, tag, variant, value, bytes);
         blobs.push((parameter_blob_offset(index), bytes.to_vec()));
@@ -434,7 +432,7 @@ impl<'a> KeymasterHidl<'a> {
     /// A key for the firmware running now, from one made under an older
     /// build. What it is bound to has to be given again, as the renewal's
     /// own parameters, or the service cannot load the key to renew it.
-    pub fn upgrade(&self, key_blob: &[u8], app_id: &[u8], nonce: &[u8]) -> Result<Vec<u8>> {
+    pub fn upgrade(&self, key_blob: &[u8], app_id: &[u8], _nonce: &[u8]) -> Result<Vec<u8>> {
         let mut m = Message::call(INTERFACE);
         m.bytes(key_blob);
         upgrade_params(&mut m, app_id)?;
@@ -531,7 +529,7 @@ impl<'a> KeymasterHidl<'a> {
     /// it keeps its keys in. The answer is the error it reports and the
     /// whole reply after that, kept as it came so it can be read by hand.
     pub fn hardware_info(&self) -> Result<(i32, Vec<u8>)> {
-        let mut m = Message::call(INTERFACE);
+        let m = Message::call(INTERFACE);
         let reply = self.device.transact(GET_HARDWARE_INFO, &m).context("ask what the key service is")?;
         let raw = reply.bytes().to_vec();
         let mut read = Answer::new(&raw);
@@ -547,7 +545,7 @@ impl<'a> KeymasterHidl<'a> {
     /// own object, so the seed is read from that object rather than through
     /// the pointer the structure holds.
     pub fn get_hmac_sharing_parameters(&self) -> Result<(Vec<u8>, Vec<u8>)> {
-        let mut m = Message::call(INTERFACE);
+        let m = Message::call(INTERFACE);
         let reply = self
             .device
             .transact(GET_HMAC_SHARING_PARAMETERS, &m)
@@ -672,7 +670,7 @@ impl<'a> KeymasterHidl<'a> {
     /// own keys become usable. The recovery has to say it, or the secure
     /// world still thinks the early boot is going on.
     pub fn early_boot_ended(&self) -> Result<()> {
-        let mut m = Message::call(HARDWARE_SERVICE);
+        let m = Message::call(HARDWARE_SERVICE);
         let reply = self.device.transact(EARLY_BOOT_ENDED, &m).context("say the early boot is over")?;
         let mut read = Answer::new(reply.bytes());
         read.status().context("say the early boot is over")?;

@@ -251,9 +251,6 @@ pub struct State {
     /// network, and whether it shows.
     pub password: Line,
     pub show_password: bool,
-    /// Passwords saved for the networks they belong to, by name, so that
-    /// joining a network again does not ask for its password again.
-    pub saved: std::collections::HashMap<Vec<u8>, String>,
     /// The phone maker's update server is known, and the update page asks
     /// it.
     pub update_server: bool,
@@ -374,7 +371,6 @@ impl Default for State {
             adding: None,
             password: Line::default(),
             show_password: false,
-            saved: Default::default(),
             update_server: false,
             check: Check::Idle,
             have: Have::Nothing,
