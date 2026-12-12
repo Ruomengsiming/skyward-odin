@@ -1,8 +1,8 @@
 //! A network interface's own settings: up or down, its address, and the
 //! default route through it, set the way ifconfig and route set them.
 
-use anyhow::{Context, Result};
-use std::net::Ipv4Addr;
+use anyhow::{bail, ensure, Context, Result};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 /// The kernel's `struct rtentry`, which the C library of a phone does not
@@ -95,6 +95,21 @@ pub fn set_up(interface: &str, up: bool) -> Result<()> {
 /// Give the interface `address` in a network of `mask`; what is sent to
 /// any other goes through `router`.
 pub fn configure(interface: &str, address: Ipv4Addr, mask: Ipv4Addr, router: Option<Ipv4Addr>) -> Result<()> {
+    configure_metric(interface, address, mask, router, 1)
+}
+
+/// Like [`configure`], but the default route it adds carries `rt_metric`
+/// rather than the lowest one. The kernel's `rt_metric` is the metric plus
+/// one, so 1 is the floor and a bigger number loses: a link the recovery
+/// would rather keep — WiFi over cellular — holds the traffic when both
+/// are up, and neither's route is taken away by the other's.
+pub fn configure_metric(
+    interface: &str,
+    address: Ipv4Addr,
+    mask: Ipv4Addr,
+    router: Option<Ipv4Addr>,
+    rt_metric: libc::c_short,
+) -> Result<()> {
     let fd = socket()?;
     let mut r = request(interface)?;
     r.ifr_ifru.ifru_addr = sockaddr(address);
@@ -112,7 +127,7 @@ pub fn configure(interface: &str, address: Ipv4Addr, mask: Ipv4Addr, router: Opt
         pad2: 0,
         pad3: 0,
         pad4: std::ptr::null_mut(),
-        metric: 1,
+        metric: rt_metric,
         dev: name.as_mut_ptr(),
         mtu: 0,
         window: 0,
@@ -135,4 +150,122 @@ pub fn unconfigure(interface: &str) -> Result<()> {
     let mut r = request(interface)?;
     r.ifr_ifru.ifru_addr = sockaddr(Ipv4Addr::UNSPECIFIED);
     ioctl(&fd, libc::SIOCSIFADDR as libc::c_int, (&mut r as *mut libc::ifreq).cast(), &format!("take the address of {interface} away"))
+}
+
+// The ioctl above is all IPv4: the kernel keeps IPv6 addresses and routes
+// in rtnetlink, which is what the two calls below speak.
+
+const NETLINK_ROUTE: libc::c_int = 0;
+const RTM_NEWADDR: u16 = 20;
+const RTM_NEWROUTE: u16 = 24;
+const NLM_F_REQUEST: u16 = 0x01;
+const NLM_F_ACK: u16 = 0x04;
+const NLM_F_CREATE: u16 = 0x400;
+const NLM_F_EXCL: u16 = 0x200;
+const IFA_ADDRESS: u16 = 1;
+const IFA_LOCAL: u16 = 2;
+const RTA_GATEWAY: u16 = 5;
+const RTA_OIF: u16 = 4;
+const RT_TABLE_MAIN: u8 = 254;
+const RTPROT_BOOT: u8 = 3;
+const RT_SCOPE_UNIVERSE: u8 = 0;
+const RTN_UNICAST: u8 = 1;
+
+/// The kernel's number for `interface`, which rtnetlink asks for by.
+fn ifindex(interface: &str) -> Result<u32> {
+    let name: Vec<libc::c_char> = interface.bytes().map(|b| b as libc::c_char).chain([0]).collect();
+    let n = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    ensure!(n != 0, "no interface named {interface}");
+    Ok(n)
+}
+
+/// Put one rtnetlink message before the kernel and read back what it says:
+/// an error code when it refused, nothing at all when it took the message.
+fn rtnetlink(ty: u16, flags: u16, body: &[u8]) -> Result<()> {
+    // SAFETY: NETLINK_ROUTE is a protocol socket() takes, and the fd is
+    // checked below.
+    let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, NETLINK_ROUTE) };
+    ensure!(fd >= 0, "open rtnetlink: {}", std::io::Error::last_os_error());
+    // SAFETY: fd is open and ours; OwnedFd closes it on every path below.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    let mut msg = Vec::with_capacity(16 + body.len());
+    msg.extend_from_slice(&((16 + body.len()) as u32).to_ne_bytes()); // nlmsg_len
+    msg.extend_from_slice(&ty.to_ne_bytes()); // nlmsg_type
+    msg.extend_from_slice(&(NLM_F_REQUEST | flags | NLM_F_ACK).to_ne_bytes()); // nlmsg_flags
+    msg.extend_from_slice(&1u32.to_ne_bytes()); // nlmsg_seq
+    msg.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_pid
+    msg.extend_from_slice(body);
+
+    // SAFETY: fd is a valid netlink socket and msg is the whole message.
+    let sent = unsafe {
+        libc::send(fd.as_raw_fd(), msg.as_ptr() as *const libc::c_void, msg.len(), 0)
+    };
+    ensure!(sent == msg.len() as isize, "send rtnetlink: {}", std::io::Error::last_os_error());
+
+    // The answer is an NLMSG_ERROR: zero when it took the message, else
+    // the negated errno.
+    let mut buf = [0u8; 4096];
+    // SAFETY: buf is a valid buffer of the size we pass.
+    let got = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+    ensure!(got >= 20, "read rtnetlink: {}", std::io::Error::last_os_error());
+    let ty = u16::from_ne_bytes([buf[4], buf[5]]);
+    if ty == 2 { // NLMSG_ERROR
+        let code = i32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]);
+        if code != 0 {
+            bail!("rtnetlink refused: {}", std::io::Error::from_raw_os_error(-code));
+        }
+    }
+    Ok(())
+}
+
+/// Append `address` to `interface` with `prefix` bits of it set, the way a
+/// dial-up link is given its own address.
+pub fn add_ipv6(interface: &str, address: Ipv6Addr, prefix: u8) -> Result<()> {
+    let index = ifindex(interface)?;
+    let mut body = Vec::new();
+    body.push(libc::AF_INET6 as u8); // ifa_family
+    body.push(prefix); // ifa_prefixlen
+    body.push(0); // ifa_flags
+    body.push(0); // ifa_scope
+    body.extend_from_slice(&index.to_ne_bytes()); // ifa_index
+    // The address under both names the kernel reads it by.
+    for ty in [IFA_ADDRESS, IFA_LOCAL] {
+        body.extend_from_slice(&20u16.to_ne_bytes()); // rtattr_len: 4 + 16
+        body.extend_from_slice(&ty.to_ne_bytes());
+        body.extend_from_slice(&address.octets());
+    }
+    rtnetlink(RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, &body)
+        .with_context(|| format!("give {interface} the address {address}"))
+}
+
+/// Send the default route through `gateway` on `interface`, losing to a
+/// link that holds a route of its own: rtnetlink takes the metric the
+/// same way the ioctl above does, as one more than it means.
+pub fn add_ipv6_route(interface: &str, gateway: Ipv6Addr, metric: u32) -> Result<()> {
+    let index = ifindex(interface)?;
+    let mut body = Vec::new();
+    body.push(libc::AF_INET6 as u8); // rtm_family
+    body.push(0); // rtm_dst_len: a default route
+    body.push(0); // rtm_src_len
+    body.push(0); // rtm_tos
+    body.push(RT_TABLE_MAIN);
+    body.push(RTPROT_BOOT);
+    body.push(RT_SCOPE_UNIVERSE);
+    body.push(RTN_UNICAST);
+    body.extend_from_slice(&0u32.to_ne_bytes()); // rtm_flags
+    // RTA_GATEWAY: the router the modem named.
+    body.extend_from_slice(&20u16.to_ne_bytes());
+    body.extend_from_slice(&RTA_GATEWAY.to_ne_bytes());
+    body.extend_from_slice(&gateway.octets());
+    // RTA_OIF: the interface to send it out of.
+    body.extend_from_slice(&8u16.to_ne_bytes());
+    body.extend_from_slice(&RTA_OIF.to_ne_bytes());
+    body.extend_from_slice(&index.to_ne_bytes());
+    // RTA_PRIORITY: the metric, as rtnetlink means it.
+    body.extend_from_slice(&8u16.to_ne_bytes());
+    body.extend_from_slice(&6u16.to_ne_bytes()); // RTA_PRIORITY
+    body.extend_from_slice(&metric.to_ne_bytes());
+    rtnetlink(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &body)
+        .with_context(|| format!("route through {gateway} on {interface}"))
 }

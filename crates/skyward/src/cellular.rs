@@ -146,65 +146,109 @@ impl Modem {
     }
 
     /// Read the address the modem gave the interface and put it there.
+    ///
+    /// Both families, when the call has both: each gets its own address and
+    /// router, and the DNS of both goes to the file the resolvers read.
     pub fn address(&self, ifname: &str) -> io::Result<()> {
-        // WDS GetCurrentSettings (0x002D) returns the address, mask, gateway
-        // and DNS the modem assigned; IPv4 only for now.
+        // WDS GetCurrentSettings (0x002D). The requested-settings mask asks
+        // for every field the modem holds, IPv4's and IPv6's alike.
         let mut c = Client::new(&self.sock, service::WDS);
         let mut content = Vec::new();
-        content.push(0x10); // TLV: request mask — address + gateway + DNS
+        content.push(0x10); // TLV: requested settings
         content.extend_from_slice(&4u16.to_be_bytes());
-        content.push(0x00); // IPv4
+        content.extend_from_slice(&u32::MAX.to_be_bytes());
         let body = c.request(self.endpoint(service::WDS as u32), 0x002D, &content, REPLY).map_err(|e| wrap(e, "WDS GetCurrentSettings"))?;
         if !qmi::result_ok(&body) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no settings from the modem"));
         }
-        let (addr, mask, router, dns) = parse_ipv4(&body)?;
-        let bad = |e: std::net::AddrParseError| io::Error::new(io::ErrorKind::InvalidData, e.to_string());
-        let addr: std::net::Ipv4Addr = addr.parse().map_err(bad)?;
-        let mask: std::net::Ipv4Addr = mask.parse().map_err(bad)?;
-        let router: std::net::Ipv4Addr = router.parse().map_err(bad)?;
+        let s = parse_settings(&body)?;
         let any = |e: anyhow::Error| io::Error::new(io::ErrorKind::Other, e.to_string());
         iface::set_up(ifname, true).map_err(any)?;
-        iface::configure(ifname, addr, mask, Some(router)).map_err(any)?;
-        // The DNS the modem reports goes where the rest of the recovery's
-        // resolvers look for it.
-        let _ = std::fs::write("/run/wlan-dns", format!("{dns}\n"));
+
+        // The route keeps WiFi's: at rt_metric 601 (the metric plus one)
+        // cellular loses to the WiFi link's own default route, so dialing
+        // does not take the traffic the WLAN was carrying — nor its DNS,
+        // which the WLAN keeps in a file of its own.
+        if let (Some(addr), Some(mask), Some(router)) = (s.addr4, s.mask4, s.route4) {
+            iface::configure_metric(ifname, addr, mask, Some(router), 601).map_err(any)?;
+        }
+        // IPv6 lives in rtnetlink, which the ioctl above does not speak.
+        if let (Some(addr), Some(router)) = (s.addr6, s.route6) {
+            iface::add_ipv6(ifname, addr, s.prefix6).map_err(any)?;
+            iface::add_ipv6_route(ifname, router, 600).map_err(any)?;
+        }
+        if s.addr4.is_none() && s.addr6.is_none() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "the modem named no address"));
+        }
+
+        // The DNS the modem reports goes where the recovery's resolvers
+        // look for a link's own, beside the WLAN's rather than over it.
+        let mut text = String::new();
+        for ip in &s.dns {
+            text.push_str(&ip.to_string());
+            text.push('\n');
+        }
+        let _ = std::fs::write("/run/cellular-dns", text);
         Ok(())
     }
 }
 
-/// Pull the IPv4 address, mask, gateway and DNS out of a WDS settings reply.
-fn parse_ipv4(body: &[u8]) -> io::Result<(String, String, String, String)> {
-    let mut addr = None;
-    let mut mask = None;
-    let mut router = None;
-    let mut dns = None;
+/// What the modem named for the call: the address, mask and router of each
+/// family it gave, and every DNS server it listed, either family's.
+struct Settings {
+    addr4: Option<std::net::Ipv4Addr>,
+    mask4: Option<std::net::Ipv4Addr>,
+    route4: Option<std::net::Ipv4Addr>,
+    addr6: Option<std::net::Ipv6Addr>,
+    /// How much of the address is the network's, as the modem said it.
+    prefix6: u8,
+    route6: Option<std::net::Ipv6Addr>,
+    dns: Vec<std::net::IpAddr>,
+}
+
+/// Pull the addresses, routers and DNS out of a WDS settings reply, both
+/// families' fields as they come.
+fn parse_settings(body: &[u8]) -> io::Result<Settings> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "a field the modem gave is short");
+    let mut s = Settings {
+        addr4: None,
+        mask4: None,
+        route4: None,
+        addr6: None,
+        prefix6: 64,
+        route6: None,
+        dns: Vec::new(),
+    };
     for (t, v) in qmi::tlvs(body) {
-        // Each IPv4 field is four bytes, big-endian.
-        let ip = |b: &[u8]| {
-            if b.len() >= 4 {
-                Some(format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]))
-            } else {
-                None
-            }
-        };
         match t {
-            0x1E => addr = ip(&v),        // IPv4 address
-            0x1F => mask = ip(&v),        // IPv4 subnet mask
-            0x20 => router = ip(&v),      // IPv4 gateway
-            0x15 => dns = ip(&v),         // IPv4 primary DNS
+            // IPv4: four octets in the order the wire carries them.
+            0x1E if v.len() >= 4 => s.addr4 = Some(std::net::Ipv4Addr::new(v[0], v[1], v[2], v[3])),
+            0x1F if v.len() >= 4 => s.mask4 = Some(std::net::Ipv4Addr::new(v[0], v[1], v[2], v[3])),
+            0x20 if v.len() >= 4 => s.route4 = Some(std::net::Ipv4Addr::new(v[0], v[1], v[2], v[3])),
+            0x15 if v.len() >= 4 => s.dns.push(std::net::IpAddr::V4(std::net::Ipv4Addr::new(v[0], v[1], v[2], v[3]))),
+            // IPv6: sixteen octets, and for the address and the router a
+            // prefix length after them.
+            0x25 if v.len() >= 16 => {
+                s.addr6 = Some(octets16(&v[..16])?);
+                if v.len() >= 17 {
+                    s.prefix6 = v[16];
+                }
+            }
+            0x26 if v.len() >= 16 => s.route6 = Some(octets16(&v[..16])?),
+            0x27 if v.len() >= 16 => s.dns.push(std::net::IpAddr::V6(octets16(&v[..16])?)),
             _ => {}
         }
     }
-    let need = |x: Option<String>, what: &str| {
-        x.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, what))
-    };
-    Ok((
-        need(addr, "no address")?,
-        need(mask, "no mask")?,
-        need(router, "no gateway")?,
-        need(dns, "no dns")?,
-    ))
+    if s.addr4.is_none() && s.addr6.is_none() {
+        return Err(bad());
+    }
+    Ok(s)
+}
+
+/// The sixteen octets of an IPv6 address, in the order they came.
+fn octets16(b: &[u8]) -> io::Result<std::net::Ipv6Addr> {
+    let a: [u8; 16] = b[..16].try_into().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "an IPv6 field is short"))?;
+    Ok(std::net::Ipv6Addr::from(a))
 }
 
 /// Bring the data call up end to end: find the modem, mind the PIN, dial,

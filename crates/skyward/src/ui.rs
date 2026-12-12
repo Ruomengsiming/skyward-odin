@@ -3118,8 +3118,12 @@ impl Pages<'_> {
                 // A join another process left may not have reached this
                 // screen's worker; the file it left still has the servers.
                 if self.servers.lock().expect("the DNS servers are not held by a thread that panicked").is_empty() {
-                    if let Ok(text) = std::fs::read_to_string(std::path::Path::new(skyward_sys::RUN).join("wlan-dns")) {
-                        let mut servers = self.servers.lock().expect("the DNS servers are not held by a thread that panicked");
+                    let mut servers = self.servers.lock().expect("the DNS servers are not held by a thread that panicked");
+                    // The WLAN's own servers, then the cellular data
+                    // call's: each link keeps a file of its own, so a dial
+                    // neither takes the WLAN's nor goes unheard.
+                    for name in ["wlan-dns", "cellular-dns"] {
+                        let Ok(text) = std::fs::read_to_string(std::path::Path::new(skyward_sys::RUN).join(name)) else { continue };
                         for line in text.lines() {
                             if let Ok(ip) = line.trim().parse() {
                                 servers.push(ip);
@@ -3138,8 +3142,12 @@ impl Pages<'_> {
                 // A join another process left may not have reached this
                 // screen's worker; the file it left still has the servers.
                 if self.servers.lock().expect("the DNS servers are not held by a thread that panicked").is_empty() {
-                    if let Ok(text) = std::fs::read_to_string(std::path::Path::new(skyward_sys::RUN).join("wlan-dns")) {
-                        let mut servers = self.servers.lock().expect("the DNS servers are not held by a thread that panicked");
+                    let mut servers = self.servers.lock().expect("the DNS servers are not held by a thread that panicked");
+                    // The WLAN's own servers, then the cellular data
+                    // call's: each link keeps a file of its own, so a dial
+                    // neither takes the WLAN's nor goes unheard.
+                    for name in ["wlan-dns", "cellular-dns"] {
+                        let Ok(text) = std::fs::read_to_string(std::path::Path::new(skyward_sys::RUN).join(name)) else { continue };
                         for line in text.lines() {
                             if let Ok(ip) = line.trim().parse() {
                                 servers.push(ip);
