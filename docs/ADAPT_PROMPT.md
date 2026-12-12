@@ -320,6 +320,7 @@ fastboot reboot recovery
 | 路径 | 用途 |
 |------|------|
 | `devices/odin/odin.toml` | 设备描述范本（含 HIDL/owners/wlan 全套） |
+| `devices/odin/libs/` | 系统 so 快照（解密 + Wi-Fi 依赖，AOSP 许可，随仓库自带） |
 | `devices/odin/pack/{build,odin_pack}.py` | 打包 |
 | `devices/odin/magisk{,-alpha}/` | Magisk 工具 + `magisk.db.template` |
 | `crates/skyward-crypto/src/keymint.rs` | **官方默认解密（KeyMint AIDL）** |

@@ -13,6 +13,7 @@
 ```text
 devices/odin/
   odin.toml           # 设备描述（haptics / WLAN / keymaster / 服务）
+  libs/               # 系统 so 快照（解密 + Wi-Fi 依赖，随仓库自带）
   magisk/             # Magisk 稳定版 30.7 boot-patch 工具
   magisk-alpha/       # Magisk Alpha 31100 boot-patch 工具
   pack/
@@ -21,13 +22,17 @@ devices/odin/
   README.md           # 本文件
 ```
 
-## 本机外部输入（不进 git）
+## 外部输入
 
-| 环境变量 | 含义 | 示例 |
+| 环境变量 | 含义 | 默认 |
 |----------|------|------|
-| `SKYWARD_ODIN_STOCK` | stock `boot.img` | `E:\小米MIX4刷机\payload-dumper-go_64\img\boot.img` |
-| `SKYWARD_ODIN_LIBS` | recovery 所需系统 so | `E:\MiMoProject\mix4-twrp\libs` |
-| `SKYWARD_ODIN_OUT` | 输出镜像 | 默认 `out/skyward-odin.img` |
+| `SKYWARD_ODIN_STOCK` | stock `boot.img`（**不进 git**，从线刷包 payload 或真机导出） | `E:\小米MIX4刷机\payload-dumper-go_64\img\boot.img` |
+| `SKYWARD_ODIN_LIBS` | recovery 所需系统 so | **仓库自带** `devices/odin/libs`（一般无需设置） |
+| `SKYWARD_ODIN_OUT` | 输出镜像 | `out/skyward-odin.img` |
+
+`libs/` 为 20 个 AOSP 许可（Apache-2.0 / MIT / Unicode）的标准系统库
+（keymaster@3.0/4.0/4.1、libhidlbase、libbinder、libkeymaster_*、libicu*、
+libxml2 等），解密与 Wi-Fi 的运行依赖都在里面，clone 下来即可直接打包。
 
 ## 构建
 

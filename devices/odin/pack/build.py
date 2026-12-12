@@ -3,6 +3,7 @@
 
 Inputs that live in this tree:
     devices/odin/odin.toml       device description
+    devices/odin/libs/           system .so snapshot decryption and Wi-Fi need
     devices/odin/magisk/         Magisk stable boot-patch tools
     devices/odin/magisk-alpha/   Magisk alpha boot-patch tools
     resources/fonts/             typefaces
@@ -11,11 +12,10 @@ Inputs that live in this tree:
 
 Inputs that come from the phone itself (not in git):
     SKYWARD_ODIN_STOCK   stock boot.img (payload dump), required
-    SKYWARD_ODIN_LIBS    folder of system .so files recovery needs
 
 Environment:
     SKYWARD_ODIN_STOCK   default: E:/小米MIX4刷机/payload-dumper-go_64/img/boot.img
-    SKYWARD_ODIN_LIBS    default: <repo>/../odin-libs  or  E:/MiMoProject/mix4-twrp/libs
+    SKYWARD_ODIN_LIBS    default: devices/odin/libs (override to use another snapshot)
     SKYWARD_ODIN_OUT     default: <repo>/out/skyward-odin.img
 
 Run from anywhere:
@@ -33,11 +33,13 @@ STOCK = os.environ.get(
     "SKYWARD_ODIN_STOCK",
     r"E:\小米MIX4刷机\payload-dumper-go_64\img\boot.img",
 )
-LIBS = os.environ.get("SKYWARD_ODIN_LIBS", os.path.join(ROOT, "odin-libs"))
+# The bundled snapshot ships with the repo; the environment variable only
+# overrides it when a build host keeps its libraries somewhere else.
+LIBS = os.environ.get("SKYWARD_ODIN_LIBS") or os.path.join(ODIN, "libs")
 if not os.path.isdir(LIBS):
-    alt = r"E:\MiMoProject\mix4-twrp\libs"
-    if os.path.isdir(alt):
-        LIBS = alt
+    legacy = os.path.join(ROOT, "odin-libs")
+    if os.path.isdir(legacy):
+        LIBS = legacy
 OUT = os.environ.get("SKYWARD_ODIN_OUT", os.path.join(ROOT, "out", "skyward-odin.img"))
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
 
