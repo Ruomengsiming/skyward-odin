@@ -168,6 +168,9 @@ tested end to end on the phone:
   `devices/<codename>.toml`: KernelSU on GKI 5.10+ phones (Magisk as the
   fallback elsewhere), KeyMint vs Keymaster HIDL decided from the VINTF
   manifest, and the full feature checklist with acceptance tests.
+- **Self-contained build**: the 20 system libraries decryption and Wi-Fi need
+  ship in `devices/odin/libs/` (all AOSP-licensed), so a clone produces an
+  image with only one external input left — the stock `boot.img`.
 
 ## Installing Skyward
 

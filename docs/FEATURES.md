@@ -215,7 +215,7 @@
 | 无 Magisk 从系统回 recovery | 系统 erofs 只读，无法装 init；需 fastboot 或装回 Magisk |
 | Magisk App 修复 ×2 | recovery 打补丁后常见 |
 | KernelSU | 本机 5.4 QGKI 不支持官方 KSU |
-| 纯源码适配包 | 必须有机型 stock boot + libs，不能「零 dump」一键出包 |
+| 纯源码适配包 | 需有机型 stock boot（odin 的 libs 已随仓库自带，新机型需自采），不能「零 dump」一键出包 |
 | 在线更新真机 OTA 全流程 | 代码已按 boot 路径改完，建议再完整回归一轮 |
 
 ---
