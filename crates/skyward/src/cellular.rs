@@ -29,10 +29,13 @@ fn wrap(e: io::Error, what: &str) -> io::Error {
     io::Error::new(e.kind(), format!("{what}: {e}"))
 }
 
-/// The modem, once its QRTR node is known.
+/// The modem, once each service's node and port are known.
 pub struct Modem {
     sock: Socket,
-    node: u32,
+    dms: Endpoint,
+    nas: Endpoint,
+    uim: Endpoint,
+    wds: Endpoint,
 }
 
 /// What the SIM card reports about itself.
@@ -49,36 +52,105 @@ pub enum Sim {
 }
 
 impl Modem {
-    /// Open the QRTR socket and find the modem's node by probing.
+    /// Open the QRTR socket and resolve the modem's node and service ports.
+    ///
+    /// The modem assigns a port per service instance, and it changes across
+    /// subsystem restarts, so the nameserver is asked rather than assuming
+    /// each service sits on the port its id names.
     pub fn open() -> io::Result<Self> {
         let sock = Socket::open()?;
-        let node = qmi::find_modem(&sock)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no modem on the QRTR bus"))?;
-        Ok(Self { sock, node })
+        let found = qmi::discover(
+            &sock,
+            &[service::WDS, service::DMS, service::NAS, service::UIM],
+            Duration::from_millis(600),
+        );
+        let pick = |svc: u16| -> io::Result<Endpoint> {
+            found
+                .iter()
+                .find(|s| s.service == svc)
+                .map(|s| s.ep)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, format!("no QMI service {svc:#04x} on the bus"))
+                })
+        };
+        let dms = pick(service::DMS)?;
+        Ok(Self {
+            sock,
+            dms,
+            nas: pick(service::NAS)?,
+            uim: pick(service::UIM)?,
+            wds: pick(service::WDS)?,
+        })
     }
 
-    fn endpoint(&self, port: u32) -> Endpoint {
-        Endpoint { node: self.node, port }
-    }
-
-    /// Ask the modem's UIM service what the card needs.
+    /// Ask the modem what the card needs.
+    ///
+    /// The card's state lives in DMS GetSIMStatus (0x31) on this modem: UIM
+    /// has no GetSIMStatus message it answers (the card status there is a
+    /// different, richer structure). The 0x01 TLV's first octet is the state.
     pub fn sim(&self) -> io::Result<Sim> {
-        let mut c = Client::new(&self.sock, service::UIM);
-        let body = c.request(self.endpoint(service::UIM as u32), 0x0010, &[], REPLY).map_err(|e| wrap(e, "UIM GetSIMStatus"))?;
-        // GetSIMStatus carries the card state as a TLV; absent/ready/pin/puk
-        // are the values that matter here.
+        let mut c = Client::new(&self.sock);
+        let body = c.request(self.dms, 0x0031, &[], REPLY).map_err(|e| wrap(e, "DMS GetSIMStatus"))?;
         for (t, v) in qmi::tlvs(&body) {
-            if t == 0x10 && !v.is_empty() {
+            if t == 0x01 && !v.is_empty() {
                 return Ok(match v[0] {
-                    0 | 1 => Sim::Ready,       // ABSENT handled below
-                    2 | 3 => Sim::PinRequired, // PIN1/PUK1 required
-                    4 | 5 => Sim::PukRequired,
+                    0x00 => Sim::Absent,       // ABSENT
+                    0x01 => Sim::Ready,        // PRESENT
+                    0x02 => Sim::PinRequired,  // PIN1_REQUIRED
+                    0x03 => Sim::PukRequired,  // PUK1_REQUIRED
+                    0x04 | 0x05 => Sim::Ready, // PIN1_VERIFIED / UNKNOWN: card is in
+                    0x06 | 0x07 => Sim::PukRequired, // PIN1/PUK1 blocked
                     _ => Sim::Absent,
                 });
             }
         }
         // No state TLV: treat a successful result as ready.
         Ok(if qmi::result_ok(&body) { Sim::Ready } else { Sim::Absent })
+    }
+
+    /// Ask the modem where it stands with the network.
+    ///
+    /// A data call cannot start until the modem is registered, and the WDS
+    /// refusal says nothing about why. The registration state names the
+    /// failure: searching means the RF is on and the network is out of reach,
+    /// not registered means no cell at all, unknown means the operating mode
+    /// is stuck.
+    ///
+    /// The state lives in NAS GetSystemInfo (0x24) on this modem: DMS has no
+    /// registration-state message (it answers QMI_ERR_NOT_FOUND for 0x32), and
+    /// the serving-system TLV (0x01) carries the state and the network type.
+    pub fn registration(&self) -> io::Result<String> {
+        let mut c = Client::new(&self.sock);
+        let body = c
+            .request(self.nas, 0x0024, &[], REPLY)
+            .map_err(|e| wrap(e, "NAS GetSystemInfo"))?;
+        if !qmi::result_ok(&body) {
+            let code = qmi::error_code(&body);
+            let hex: String = body.iter().take(48).map(|b| format!("{b:02x}")).collect();
+            return Err(io::Error::new(io::ErrorKind::Other, format!("NAS refused GetSystemInfo: QMI_ERR_{code} body={hex}")));
+        }
+        let mut state: Option<u16> = None;
+        let mut rat: Option<u8> = None;
+        for (t, v) in qmi::tlvs(&body) {
+            match t {
+                // Serving system: registration state first octet, network
+                // type second (CDMA voice/data and LTE alike).
+                0x01 if v.len() >= 2 => {
+                    state = Some(u16::from(v[0]));
+                    rat = Some(v[1]);
+                }
+                _ => {}
+            }
+        }
+        let state = match state {
+            Some(n) => registration_name(n),
+            None => "no-state-TLV".to_string(),
+        };
+        let rat = match rat {
+            Some(r) => network_type_name(r),
+            None => "rat=none".to_string(),
+        };
+        Ok(format!("{state} {rat}"))
     }
 
     /// Enter the SIM's PIN so the card will serve the network.
@@ -89,13 +161,13 @@ impl Modem {
         content.push(0x01); // TLV: PIN
         let bytes = pin.as_bytes();
         let len = (2 + bytes.len()) as u16;
-        content.extend_from_slice(&len.to_be_bytes());
+        content.extend_from_slice(&len.to_le_bytes());
         content.push(0x00); // slot 1 (the first card)
         content.push(bytes.len() as u8);
         content.extend_from_slice(bytes);
 
-        let mut c = Client::new(&self.sock, service::UIM);
-        let body = c.request(self.endpoint(service::UIM as u32), 0x0011, &content, REPLY).map_err(|e| wrap(e, "UIM EnterPIN"))?;
+        let mut c = Client::new(&self.sock);
+        let body = c.request(self.uim, 0x0011, &content, REPLY).map_err(|e| wrap(e, "UIM EnterPIN"))?;
         if qmi::result_ok(&body) {
             Ok(())
         } else {
@@ -111,21 +183,21 @@ impl Modem {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the SIM wants its PIN"));
         }
         // WDS StartNetworkInterface (0x0020): APN as a string TLV (0x14),
-        // IP family preference as a byte TLV (0x19, 0x04 = IPv4).
+        // IP family preference as a uint16 TLV (0x19, 0x0000 = dual).
         let mut content = Vec::new();
         let apn_b = apn.as_bytes();
         content.push(0x14);
-        content.extend_from_slice(&((apn_b.len() + 1) as u16).to_be_bytes());
+        content.extend_from_slice(&((apn_b.len() + 1) as u16).to_le_bytes());
         content.extend_from_slice(apn_b);
         content.push(0x00); // NUL-terminated
         content.push(0x19);
-        content.extend_from_slice(&1u16.to_be_bytes());
-        content.push(0x04); // IPv4
+        content.extend_from_slice(&2u16.to_le_bytes());
+        content.extend_from_slice(&0u16.to_le_bytes()); // dual
 
-        let mut c = Client::new(&self.sock, service::WDS);
-        let body = c.request(self.endpoint(service::WDS as u32), 0x0020, &content, REPLY).map_err(|e| wrap(e, "WDS StartNetworkInterface"))?;
+        let mut c = Client::new(&self.sock);
+        let body = c.request(self.wds, 0x0020, &content, REPLY).map_err(|e| wrap(e, "WDS StartNetworkInterface"))?;
         if !qmi::result_ok(&body) {
-            return Err(io::Error::new(io::ErrorKind::Other, "the modem refused the data call"));
+            return Err(refused("the modem refused the data call", &body));
         }
         // The reply names the new packet-data handle; the interface follows
         // once the call is up. Give the modem a moment to make it.
@@ -152,12 +224,12 @@ impl Modem {
     pub fn address(&self, ifname: &str) -> io::Result<()> {
         // WDS GetCurrentSettings (0x002D). The requested-settings mask asks
         // for every field the modem holds, IPv4's and IPv6's alike.
-        let mut c = Client::new(&self.sock, service::WDS);
+        let mut c = Client::new(&self.sock);
         let mut content = Vec::new();
         content.push(0x10); // TLV: requested settings
-        content.extend_from_slice(&4u16.to_be_bytes());
-        content.extend_from_slice(&u32::MAX.to_be_bytes());
-        let body = c.request(self.endpoint(service::WDS as u32), 0x002D, &content, REPLY).map_err(|e| wrap(e, "WDS GetCurrentSettings"))?;
+        content.extend_from_slice(&4u16.to_le_bytes());
+        content.extend_from_slice(&u32::MAX.to_le_bytes());
+        let body = c.request(self.wds, 0x002D, &content, REPLY).map_err(|e| wrap(e, "WDS GetCurrentSettings"))?;
         if !qmi::result_ok(&body) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no settings from the modem"));
         }
@@ -249,6 +321,79 @@ fn parse_settings(body: &[u8]) -> io::Result<Settings> {
 fn octets16(b: &[u8]) -> io::Result<std::net::Ipv6Addr> {
     let a: [u8; 16] = b[..16].try_into().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "an IPv6 field is short"))?;
     Ok(std::net::Ipv6Addr::from(a))
+}
+
+/// Name the modem's registration state from DMS's code for it.
+fn registration_name(state: u16) -> String {
+    match state {
+        0 => "NOT_REGISTERED".to_string(),
+        1 => "REGISTERED".to_string(),
+        2 => "SEARCHING".to_string(),
+        3 => "REGISTRATION_DENIED".to_string(),
+        4 => "UNKNOWN".to_string(),
+        5 => "REGISTERED_ROAMING".to_string(),
+        _ => format!("STATE_{state}"),
+    }
+}
+
+/// Name the network type byte the serving-system TLV reports.
+///
+/// This device is China Telecom's CDMA+LTE ("genma1x") modem, so the CDMA and
+/// EVDO values are the ones that turn up; LTE is what the ctnet APN wants.
+fn network_type_name(rat: u8) -> String {
+    match rat {
+        0x00 => "UNKNOWN".to_string(),
+        0x01 => "CDMA_1X".to_string(),
+        0x02 => "CDMA_1X_EVDO".to_string(),
+        0x03 => "CDMA_1X_EVDO_REV0".to_string(),
+        0x04 => "CDMA_1X_EVDO_REVA".to_string(),
+        0x05 => "CDMA_1X_EVDO_REVB".to_string(),
+        0x06 => "CDMA_1X_EVDO_REVC".to_string(),
+        0x07 => "CDMA_1X_EVDO_REVD".to_string(),
+        0x08 => "GSM".to_string(),
+        0x09 => "EDGE".to_string(),
+        0x0a => "WCDMA".to_string(),
+        0x0b => "HSDPA".to_string(),
+        0x0c => "HSUPA".to_string(),
+        0x0d => "LTE".to_string(),
+        0x0e => "LTE_CA".to_string(),
+        _ => format!("RAT_{rat:#04x}"),
+    }
+}
+
+/// Report where the modem stands with the network, without dialing.
+///
+/// A one-shot diagnostic for the "the call refused, why" case: find the
+/// modem and print what DMS says about its registration and access
+/// technology. Does not touch the SIM or start any data call.
+pub fn probe_registration() -> io::Result<String> {
+    let modem = Modem::open()?;
+    let sim = modem.sim().unwrap_or(Sim::Absent);
+    // The reply's body is not always a well-formed TLV list; when it is not,
+    // the raw packet is the clue the caller needs, so hand it back too.
+    let mut c = Client::new(&modem.sock);
+    let raw = c
+        .raw(modem.nas, 0x0024, &[], REPLY)
+        .map_err(|e| wrap(e, "NAS GetSystemInfo"))?;
+    let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    let reg = modem.registration().unwrap_or_else(|e| format!("refused: {e}"));
+    // Which node and port each service lives on: the ports the modem
+    // assigned this boot, so a stale port shows up right here.
+    let ports = format!(
+        "ports dms={}/{} nas={}/{} uim={}/{} wds={}/{}",
+        modem.dms.node, modem.dms.port,
+        modem.nas.node, modem.nas.port,
+        modem.uim.node, modem.uim.port,
+        modem.wds.node, modem.wds.port,
+    );
+    Ok(format!("sim={sim:?} {reg} {ports} raw={hex}"))
+}
+
+/// Name a refusal: the QMI error code the modem gave, plus its reply.
+fn refused(what: &str, body: &[u8]) -> io::Error {
+    let code = qmi::error_code(body);
+    let hex: String = body.iter().take(96).map(|b| format!("{b:02x}")).collect();
+    io::Error::new(io::ErrorKind::Other, format!("{what}: QMI_ERR_{code} body={hex}"))
 }
 
 /// Bring the data call up end to end: find the modem, mind the PIN, dial,

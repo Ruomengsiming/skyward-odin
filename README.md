@@ -163,14 +163,24 @@ tested end to end on the phone:
 - **MIX 4 hardware bring-up**: WLAN firmware (`amss.bin` and the rest — without
   them loading Wi-Fi panics the kernel), AW8697 haptics, the USB
   input-current charging fix, `fstab.default` and the gatekeeper service.
-- **Cellular data dial (code in place, awaiting the modem).**
-  `recovery cellular --apn ctnet [--pin X]`: the QRTR/QMI transport, the SIM's
-  PIN (where Xiaomi's SIM security protection lands), the WDS dial and the
-  dual-stack address are all written, and the transport plus the modem's node
-  are verified on the phone. **Not yet end-to-end**: the modem subsystem is
-  loaded by XBL with nothing in the recovery to start it, so it sits in
-  `OFFLINING` and UIM/WDS do not answer. The dial keeps its own DNS file and
-  route metric, so it never takes either from the WLAN.
+- **Cellular data dial — modem, SIM and carrier config all up; registration
+  still blocked.**
+  `recovery cellular --apn ctnet [--pin X]` brings the modem up over QRTR/QMI:
+  transport verified, SIM read (`Ready`), DMS/NAS/UIM/WDS/PDC all answer
+  (modem `ONLINE`), the CT `hVoLTE_OPNMKT_CT` MBN is loaded, selected **and**
+  activated through PDC — which lives on service `0x24`, not the `0x41` earlier
+  notes assumed — and the UIM provisioning session is bound
+  (`primary = 0x0001`, USIM `state = 7`), all of it surviving modem restarts.
+  Registration still does not complete: `NAS` reports `NOT_PROVISIONED (0x10)`
+  and never receives the SIM's IMSI, so `srv_status` stays `0` and no attach is
+  attempted. The last known obstacle is a deterministic modem crash
+  (`enl2_dl:0x15c`) that fires whenever the modem is taken to `ONLINE` while a
+  UIM provisioning session is active — the two states cannot coexist on this
+  firmware. Full evidence, encodings, the crash matrix and the remaining
+  candidate fixes are in [`docs/CELLULAR_HANDOFF.md`](docs/CELLULAR_HANDOFF.md).
+  `recovery cellular --regstate` prints the registration probe and stops. The
+  dial keeps its own DNS file and route metric, so it never takes either from
+  the WLAN.
 - **Adaptation guide**: [`docs/ADAPT_PROMPT.md`](docs/ADAPT_PROMPT.md) — a
   probe-first checklist that turns a device model plus an ADB connection into a
   `devices/<codename>.toml`: KernelSU on GKI 5.10+ phones (Magisk as the

@@ -148,6 +148,9 @@ enum Cmd {
         /// The SIM's PIN, when the card asks for one.
         #[arg(long)]
         pin: Option<String>,
+        /// Just report where the modem stands with the network and stop.
+        #[arg(long)]
+        regstate: bool,
     },
     /// Dump what the phone's programs logged, as the log page exports it.
     #[cfg(target_os = "android")]
@@ -353,7 +356,7 @@ fn main() -> Result<()> {
         #[cfg(target_os = "android")]
         Cmd::Wlan { wait, keep, ssid } => wlan_cmd(wait, keep, ssid.as_deref()),
         #[cfg(target_os = "android")]
-        Cmd::Cellular { apn, pin } => cellular_cmd(&apn, pin.as_deref()),
+        Cmd::Cellular { apn, pin, regstate } => cellular_cmd(&apn, pin.as_deref(), regstate),
         #[cfg(target_os = "android")]
         Cmd::Logcat => {
             let bytes = ui::logcat_dump()?;
@@ -1765,7 +1768,11 @@ fn wlan_cmd(wait_secs: u64, keep: bool, ssid: Option<&str>) -> Result<()> {
 /// mind the SIM's PIN when the card asks for one, dial the APN, and give
 /// the rmnet interface the address the modem hands back.
 #[cfg(target_os = "android")]
-fn cellular_cmd(apn: &str, pin: Option<&str>) -> Result<()> {
+fn cellular_cmd(apn: &str, pin: Option<&str>, regstate: bool) -> Result<()> {
+    if regstate {
+        println!("{}", cellular::probe_registration().map_err(|e| anyhow!("{e}"))?);
+        return Ok(());
+    }
     println!("apn={apn} dialing…");
     let ifname = cellular::connect(apn, pin).map_err(|e| anyhow!("{e}"))?;
     println!("connected on {ifname}");

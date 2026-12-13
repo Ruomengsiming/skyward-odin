@@ -1,0 +1,245 @@
+# Cellular handoff — MIX 4 (odin) Skyward recovery
+
+> Status snapshot: 2026-12-14 · session `ses_ffe5d9411ef1cffeYYeDaRSp1R`
+> Goal: `recovery cellular --apn ctnet` in recovery → IP → `rmnet_data*` → real connectivity
+> Device: Xiaomi MIX 4 (odin / SM8350), adb `7395f737`, currently in recovery,
+> China Telecom SIM, slot `_b`.
+
+This file is the continuation record for the next machine. Everything below was
+verified on the phone; commands are reproducible as written.
+
+---
+
+## 1. Where we stand
+
+| Sub-goal | State | Evidence |
+|---|---|---|
+| Modem bring-up (QRTR/QMI full chain) | **done** | modem `ONLINE`; DMS/NAS/WDS/UIM/PDC all answer; SIM present, USIM `state=7` (ready) |
+| Carrier config (MBN) load + select + activate | **done** | PDC `GetSelected` returns `hVoLTE_OPNMKT_CT`, id `b4ab0f078ea2cbf2acc800fe21944ce04c225db6`, selection survives modem SSR |
+| UIM subscription binding | **done** | `UIM 0x38` sets `primary = 0x0001`, USIM app `state=7`; persisted in EFS across 19 modem crashes |
+| WDS/NAS subscription binding | **done** | `WDS 0xAF` then `WDS 0xB0` on the **same socket** now reports subscription `1` (was `0xff`) |
+| Band / mode preference | **done** | `NAS 0x34`: mode pref `0x007f`, LTE/TDSCDMA/NR band maps all non-zero |
+| **Network registration** | **blocked** | `NAS 0x25` (home network) → `NOT_PROVISIONED (0x10)`; `NAS 0x24` `srv_status = 0`; home PLMN reads `000 00` |
+| Dial / IP / rmnet / connectivity | not reached | depends on registration |
+
+**One-line summary:** every QMI-side prerequisite is now satisfied; the modem
+still refuses to hand NAS a subscription, so it never attaches.
+
+---
+
+## 2. What was proven this session
+
+### 2.1 `UIM 0x38` — the earlier blocker, solved
+
+Earlier attempts (~60 variants) all returned `MALFORMED (0x01)`. The cause was
+**the wrong AID**, not the framing. Reference implementation:
+`AERA-src/dodge/mobile_data/sim.hpp`.
+
+```cpp
+Tlv(request, 1, {subscription == 2 ? 2 : 0, 1});   // TLV 0x01 = {session_type, activate}
+Bytes app{card.slot, card.aid.size()};
+app.insert(app.end(), card.aid.begin(), card.aid.end());
+Tlv(request, 0x10, app);                            // TLV 0x10 = {slot, aid_len, aid}
+```
+
+The card exposes two applications (parsed out of `UIM 0x2F` TLV `0x10`):
+
+| # | type | AID | identity |
+|---|---|---|---|
+| 0 | 4 | `a0000003431002ff86ff0389ffffffff` | CSIM (3GPP2) |
+| 1 | **2** | `a0000000871002ff86ff0389ffffffff` | **USIM (3GPP)** — this is the one `ProvisioningCandidate` wants (`type == 2`) |
+
+Working request (26 bytes), verified `SUCCESS` and it sticks:
+
+```
+qmi_q7 0 <uim_port> 0x38 01020000011012000110a0000000871002ff86ff0389ffffffff
+```
+
+Result: `primary = 0x0001`, USIM `state = 7` (was `0xffff` / `state = 1`).
+
+`session_type` scan (0…12) with the correct AID: only **0** is correct for the
+primary subscription. `2` and `10` return success but **wipe `primary` back to
+`0xffff`** — do not use them.
+
+### 2.2 PDC — carrier config is selected *and* activated
+
+PDC's service id is **`0x24` (36), not `0x41`** as older notes claimed. It was
+recovered from `qcril/libqmiservices.so` (`pdc_qmi_idl_service_object_v01`,
+field `[2]`). It shows up in `qrtr_dump` mislabelled as "CAT"; on this boot it
+sits at `node=0 port=25`.
+
+| msg | purpose | payload that works |
+|---|---|---|
+| `0x20` | register for indications | `10 01 00 01` |
+| `0x22` | GetSelected | `01 04 00 <type u32>` + `10 04 00 01 00 00 00` |
+| `0x24` | ListConfigs | `10 04 00 01 00 00 00` + `11 04 00 <type u32>` |
+| `0x26` | LoadConfig (chunked, real MBN bytes only) | see `pdc_load.c` |
+| `0x23` | SetSelected | `01 15 00 14 <20-byte id>` |
+| `0x27` | **Activate** | `01 04 00 00 00 00 00` (cfgtype u32 = 0) → `SUCCESS` + indication `00 00` |
+
+PDC replies arrive as **indications (type `0x04`)**, so single-shot `qmi_q7`
+misses them — use `qmi_ind`, which drains every packet.
+
+The CT MBN lives at
+`/vendor/firmware_mnt/image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CT/Commercial/hVoLTE_OpenMkt/mcfg_sw.mbn`
+(95440 bytes) and can be pushed with `pdc_load <port> <mbn_path> <id>`.
+
+### 2.3 Subscription bind is **per client connection**
+
+QMI `NAS 0x45` / `WDS 0xAF` bind to the calling client. Running the bind in one
+process and the query in another silently leaves the query unbound — that is why
+`WDS 0xB0` kept returning `0xff`. Fix: one socket for both.
+
+`qmi_seq.c` (this session) does exactly that:
+
+```
+qmi_seq 0 <wds_port> 0xaf:01040001000000 0xb0
+#   → 0xB0 TLV 0x10 = 01 00 00 00   (subscription 1)
+```
+
+Encodings: `WDS 0xAF` takes a **u32** (`01 04 00 01 00 00 00`, 7 bytes — note
+there is no padding byte; an 8-byte variant is `MALFORMED`),
+`NAS 0x45` takes a **u8** (`01 01 00 00` = subscription 1 → value 0).
+
+### 2.4 DMS operating mode
+
+`DMS 0x2D` reads back **5** after every modem boot; `DMS 0x2E` with `01 01 00 00`
+sets it to `0` (ONLINE). While ONLINE the modem actually sees an RF cell —
+`NAS 0x24` TLV `0x01` last byte becomes `0c` (NR5G) instead of `00`.
+
+But ONLINE and an active UIM provisioning session **cannot coexist on this
+firmware**: see §4.
+
+---
+
+## 3. Reproducible bring-up
+
+Ports are re-allocated on every modem restart — **never hardcode them**:
+
+```
+qrtr_lookup 0x03   # NAS
+qrtr_lookup 0x02   # DMS
+qrtr_lookup 0x01   # WDS
+qrtr_lookup 0x0b   # UIM
+qrtr_lookup 0x24   # PDC
+```
+
+Boot order that keeps the modem alive (`archive/scripts/all_in_one.sh`):
+
+```
+RELATED > /sys/devices/platform/soc/4080000.qcom,mss/subsys8/restart_level
+echo -n /vendor/firmware_mnt/image > /sys/module/firmware_class/parameters/path
+mount --bind /skyward/persist /mnt/vendor/persist      # fixes the RFS broken symlink
+/vendor/bin/tftp_server &                              # before modem boot (0x1000)
+/vendor/bin/rmt_storage &                              # before insmod (else 65s DOG fatal)
+insmod /data/local/tmp/modem_loader.ko
+/data/local/tmp/qmi_keepalive &
+```
+
+Then: `UIM 0x38` → `WDS 0xAF` → `NAS 0x45` (all in mode 5, see §4) → poll `NAS 0x24`.
+
+Building the tools:
+
+```
+clang --target=aarch64-linux-android30 -static -O2 -o <out> <src>.c
+```
+
+Building the recovery image:
+
+```powershell
+$env:PATH = "C:\Users\hanji\.cargo\bin;" + $env:PATH
+$env:NDK_HOME = 'F:\DevCache\android\sdk\ndk\android-ndk-r29'
+$env:SKYWARD_ODIN_STOCK  = 'F:\手机刷机\小米MIX4\payload-dumper-go-64\img\boot.img'
+$env:SKYWARD_ODIN_OUT    = '<repo>\out\skyward-odin.img'
+python devices\odin\pack\build.py
+```
+
+(The `cellular` subcommand only exists on the **B** slot build.)
+
+---
+
+## 4. The remaining blocker
+
+`NAS 0x25` (home network) answers `NOT_PROVISIONED (0x10)` and `NAS 0x44` shows
+the home PLMN as `000 00`, i.e. **the modem never hands NAS the SIM's IMSI**
+(should be `460115471648616` → 460 11). `NAS 0x24` therefore keeps
+`srv_status = 0` and no attach is attempted.
+
+Everything that could feed NAS has already been tried and works: `UIM 0x38`
+(succeeds, persists), `NAS 0x45` (succeeds, same-socket), PDC activate, band and
+mode preference. UIM itself reads the card fine — `UIM 0x47` recovers the ICCID
+`898603…`, so SIM communication is healthy.
+
+### 4.1 The firmware crash (important, do not re-derive)
+
+Modem dies with an identical exception every time:
+
+```
+EX:kernel:0x0:enl2_dl:0x15c PC=0xc0821af0 LR=0xd8abe0fc BADVA=0x0 CAUSE=0x7103
+```
+
+`restart_level = RELATED` keeps it a modem-only restart. Watch it with:
+
+```
+dmesg | grep -c 'Restart sequence for modem completed'   # crash counter
+```
+
+It reached 19 during this session. The trigger is deterministic:
+
+| sequence | outcome |
+|---|---|
+| `DMS 0x2E` ONLINE while `primary = 0xffff` | safe, mode stays 0 |
+| `DMS 0x2E` ONLINE while `primary = 0x0001` | **crash**, and `primary` is reset to `0xffff` |
+| `UIM 0x38` while mode = 0 (ONLINE) | **crash** (reproduced 8/8 and again after a 60 s settle) |
+
+So the two states we need — ONLINE and a provisioned UIM session — are mutually
+exclusive on this firmware. A 60 s gap on either side does not help. This is the
+single thing to break next.
+
+`echo reset > .../subsys8/system_debug` writes successfully but is a **no-op**
+(no SSR in dmesg); `state` is mode `0444` and cannot be written.
+
+### 4.2 Candidate next steps, in order
+
+1. **Decouple the crash from the attach attempt.** `enl2_dl` is an L2 downlink
+   path, which suggests the modem dies while setting up a bearer/RRC — likely a
+   bad or mismatched MBN. Test by clearing/deactivating the PDC selection
+   (`0x23 SetSelected` with `01 01 00 00`, i.e. `id_len = 0`) and re-running the
+   ONLINE sequence. If the crash stops, the CT MBN is the culprit and a
+   different one (or the stock default) should be selected.
+2. **`mcfg_autoselect_by_uim`** — the EFS item that makes the modem pick its MBN
+   from the IMSI. Without it the modem may never run the UIM-matched
+   provisioning path that arms NAS. EFS images are IMGEFS1, magic `49 4d 47 45
+   46 53 31` at offset `0x28`; dumps live in `/data/local/tmp/efs_now_sdf*.img`.
+   **Back up `modem_fs1`/`modem_fs2` before writing anything.**
+3. **Compare against a healthy Android boot.** `preboot/` and `postboot/` hold
+   EFS snapshots from before/after Android boots — diff them for what qcril
+   writes that we do not.
+4. If ONLINE proves unnecessary, stay in mode 5 (RF already reports −57 dBm
+   there) and attack `NOT_PROVISIONED` directly.
+
+### 4.3 Known dead ends (do not repeat)
+
+- `NAS 0x45` / `WDS 0xAF` encodings are already correct — different values (0, 1,
+  2, u32 vs u8) do not change `NOT_PROVISIONED`.
+- `UIM 0x00` reset, deactivate→activate cycle, and `session_type` 1…12: no effect
+  or actively harmful (2 and 10 clear `primary`).
+- `NAS` manual register → `DEVICE_UNSUPPORTED`, network scan → `INTERNAL`,
+  attach/detach → `NO_EFFECT`.
+- PDC message ids outside `0x20…0x28` all return `0x39` (unknown); there is no
+  QMI "auto-select" message — that is the EFS item in §4.2 step 2.
+- Scanning `NAS`/`DMS`/`UIM` ids with **empty payloads** is safe, but a `SET`
+  message fired during an ONLINE transition is what tends to trip the crash.
+
+---
+
+## 5. Gotchas on this platform
+
+- `msgid` arguments must be `0x`-prefixed — bare `45` is parsed as decimal 45.
+- Payload hex must contain **no spaces** (`hexbytes()` stops at the first one).
+- `qrtr_dump` needs a node argument: `qrtr_dump 0`.
+- DMS re-registers on a new port after every SSR (seen 71 → 66 → 67 → 70 → 69),
+  so resolve ports before every batch.
+- PowerShell eats `$(...)`, `$?` and quotes — push a script and run it on the
+  device instead of inlining device shell.
+- `adb kill-server` breaks a running command chain; run it separately.

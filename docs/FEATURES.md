@@ -91,7 +91,7 @@
 | 功能 | 说明 |
 |------|------|
 | Wi-Fi | 扫描/连接/保存密码（persist 分区）；隐藏网 auto-join；CLI `recovery wlan` |
-| 蜂窝数据 | `recovery cellular --apn ctnet [--pin X]`：QRTR/QMI 找 modem → 查 SIM/PIN → WDS 拨号 → 双栈地址。与 Wi-Fi 分开 DNS（`/run/cellular-dns`）与路由 metric（601），互不抢占。**待 modem 启动后端到端验证** |
+| 蜂窝数据 | `recovery cellular --apn ctnet [--pin X]`：QRTR/QMI 找 modem → 查 SIM/PIN → 把 modem 拉起到 `ONLINE`（DMS/NAS/UIM/WDS/PDC 均响应、SIM `Ready`）→ 通过 **PDC（服务 id `0x24`，非旧笔记中的 `0x41`）** 加载+选中+激活 CT `hVoLTE_OPNMKT_CT` MBN（选择跨 modem 重启保持）→ `UIM 0x38` 绑定订阅（`primary=0x0001`、USIM `state=7`，EFS 持久）→ `WDS 0xAF`/`NAS 0x45` 绑定（**必须与查询同 socket**，否则按客户端生效的绑定不生效）。**但 recovery 内仍无法注册**：`NAS` 回 `NOT_PROVISIONED (0x10)`、始终拿不到 SIM 的 IMSI，`srv_status=0` 不发起附着。最后的拦路虎是固件崩溃 `enl2_dl:0x15c`——只要在 UIM 供给会话有效时把 modem 切到 `ONLINE` 就必崩，两种状态在本固件上互斥。证据、编码、崩溃矩阵与候选解法见 [`docs/CELLULAR_HANDOFF.md`](CELLULAR_HANDOFF.md)。`recovery cellular --regstate` 只打印注册探测结果。与 Wi-Fi 分开 DNS（`/run/cellular-dns`）与路由 metric（601），互不抢占 |
 | 检查更新 | Magisk channel / 系统 update server；DNS 从 lease 落盘，CLI 与 UI 共享 |
 | USB | adb、MTP 文件传输 |
 | 触觉 | 见第三节 |

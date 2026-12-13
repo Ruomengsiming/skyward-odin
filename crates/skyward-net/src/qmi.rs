@@ -19,19 +19,89 @@ use libc::{c_int, sockaddr, sockaddr_storage, socket, SOCK_DGRAM};
 const AF_QIPCRTR: c_int = 42;
 
 /// QMI service ids the dial path uses.
+///
+/// These name the service, not the port: the modem assigns a port per
+/// service instance, and the port changes with every subsystem restart, so
+/// the caller must look the port up (via [`discover`]) rather than assume
+/// the service sits on the port its id names.
 pub mod service {
     pub const CTL: u16 = 0x00;
+    pub const WDS: u16 = 0x01;
     pub const DMS: u16 = 0x02;
     pub const NAS: u16 = 0x03;
-    pub const UIM: u16 = 0x21;
-    pub const WDS: u16 = 0x22;
+    pub const UIM: u16 = 0x0b;
 }
+
+/// The QRTR nameserver listens here, not on port 0.
+const QRTR_PORT_CTRL: u32 = 0xffff_fffe;
+/// Ask the nameserver which node and port host a service.
+const QRTR_TYPE_NEW_LOOKUP: u32 = 10;
+/// The nameserver's answer to a lookup: a new-server record.
+const QRTR_TYPE_NEW_SERVER: u32 = 4;
+/// One nameserver build numbers the same record differently.
+const QRTR_NS_CMD_NEW_SERVER: u32 = 3;
 
 /// A QRTR endpoint: one node id plus one port (a QMI service).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Endpoint {
     pub node: u32,
     pub port: u32,
+}
+
+/// A resolved QMI service: which node and port host it.
+#[derive(Debug, Clone, Copy)]
+pub struct Service {
+    pub service: u16,
+    pub ep: Endpoint,
+}
+
+/// Ask the QRTR nameserver which node and port host each of `services`.
+///
+/// The modem does not put its services on the ports their ids name: the
+/// nameserver assigns one port per instance, and it changes across
+/// subsystem restarts. This sends a lookup per service and collects the
+/// server records the nameserver answers with, so a modem reboot does not
+/// leave us talking to ports the old modem held.
+pub fn discover(sock: &Socket, services: &[u16], timeout: Duration) -> Vec<Service> {
+    // The nameserver is node-local; the records it answers with name the
+    // node and port the service actually lives on.
+    let ctl = Endpoint { node: sock.local_node(), port: QRTR_PORT_CTRL };
+    for &svc in services {
+        let mut pkt = [0u8; 20];
+        pkt[0..4].copy_from_slice(&QRTR_TYPE_NEW_LOOKUP.to_le_bytes());
+        // The record's service-id field is a u32, not the 16-bit id we looked up by.
+        pkt[4..8].copy_from_slice(&u32::from(svc).to_le_bytes());
+        let _ = sock.send_to(ctl, &pkt);
+    }
+
+    let mut out = Vec::new();
+    let deadline = Instant::now() + timeout;
+    let mut rbuf = [0u8; 256];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let (_, n) = match sock.recv_from(&mut rbuf, left) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        if n < 20 {
+            continue;
+        }
+        let cmd = u32::from_le_bytes(rbuf[0..4].try_into().expect("4 bytes"));
+        if cmd != QRTR_TYPE_NEW_SERVER && cmd != QRTR_NS_CMD_NEW_SERVER {
+            continue;
+        }
+        let svc = u16::from_le_bytes(rbuf[4..6].try_into().expect("2 bytes"));
+        if !services.contains(&svc) {
+            continue;
+        }
+        let node = u32::from_le_bytes(rbuf[12..16].try_into().expect("4 bytes"));
+        let port = u32::from_le_bytes(rbuf[16..20].try_into().expect("4 bytes"));
+        out.push(Service { service: svc, ep: Endpoint { node, port } });
+    }
+    out
 }
 
 /// A QRTR socket bound to a local port, able to send to any endpoint.
@@ -177,25 +247,12 @@ impl Drop for Socket {
 /// One QMI request/response exchange over a socket.
 pub struct Client<'a> {
     sock: &'a Socket,
-    service: u16,
     tx: u16,
 }
 
 impl<'a> Client<'a> {
-    pub fn new(sock: &'a Socket, service: u16) -> Self {
-        Self { sock, service, tx: 0 }
-    }
-
-    /// Send a request and report whether the endpoint answered at all.
-    ///
-    /// Used to find which node hosts a service: any reply — success, error
-    /// or otherwise — proves the service is registered there, whatever the
-    /// reply's own framing says.
-    pub fn ping(&mut self, ep: Endpoint, msg_id: u16, content: &[u8], timeout: Duration) -> bool {
-        match self.request_raw(ep, msg_id, content, timeout) {
-            Ok(_) => true,
-            Err(_) => false,
-        }
+    pub fn new(sock: &'a Socket) -> Self {
+        Self { sock, tx: 0 }
     }
 
     /// Send a QMI request and wait for any reply from the same endpoint.
@@ -211,14 +268,14 @@ impl<'a> Client<'a> {
     ) -> io::Result<Vec<u8>> {
         self.tx = self.tx.wrapping_add(1);
         let tx = self.tx;
-        let mut buf = Vec::with_capacity(11 + content.len());
-        buf.push(0x00); // flags: request
-        buf.extend_from_slice(&tx.to_be_bytes());
-        let body = (2 + 2 + 2 + content.len()) as u16;
-        buf.extend_from_slice(&body.to_be_bytes());
-        buf.extend_from_slice(&self.service.to_be_bytes());
-        buf.extend_from_slice(&msg_id.to_be_bytes());
-        buf.extend_from_slice(&(content.len() as u16).to_be_bytes());
+        // The standard QMI header (kernel qmi.h `struct qmi_header`) is
+        // seven octets: type(1) | txn_id_le(2) | msg_id_le(2) | len_le(2).
+        // It is little-endian, and carries no service id.
+        let mut buf = Vec::with_capacity(7 + content.len());
+        buf.push(0x00); // type: request
+        buf.extend_from_slice(&tx.to_le_bytes());
+        buf.extend_from_slice(&msg_id.to_le_bytes());
+        buf.extend_from_slice(&(content.len() as u16).to_le_bytes());
         buf.extend_from_slice(content);
 
         self.sock.send_to(ep, &buf)?;
@@ -234,11 +291,20 @@ impl<'a> Client<'a> {
             if from.node != ep.node || from.port != ep.port {
                 continue; // not ours; keep waiting
             }
-            if n < 5 {
+            if n < 7 {
                 continue;
             }
             return Ok(rbuf[..n].to_vec());
         }
+    }
+
+    /// Send a QMI request and return the raw reply packet, header included.
+    ///
+    /// A diagnostic for the "the reply does not parse" case: the caller gets
+    /// every byte the modem sent, so a malformed or unexpected reply can be
+    /// decoded by hand instead of being swallowed by [`Client::request`].
+    pub fn raw(&mut self, ep: Endpoint, msg_id: u16, content: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
+        self.request_raw(ep, msg_id, content, timeout)
     }
 
     /// Send a QMI request and wait for the reply with the same tx id.
@@ -258,7 +324,7 @@ impl<'a> Client<'a> {
         // The reply carries the transaction id we sent; match it so an
         // earlier request's late reply is not taken for this one's.
         if raw.len() >= 3 {
-            let r_tx = u16::from_be_bytes([raw[1], raw[2]]);
+            let r_tx = u16::from_le_bytes([raw[1], raw[2]]);
             if r_tx != self.tx {
                 // A reply to another transaction: keep waiting is not an
                 // option here (request_raw already returned), so treat a
@@ -266,22 +332,23 @@ impl<'a> Client<'a> {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "qmi tx mismatch"));
             }
         }
-        // QMI response body starts at byte 5: svc(2) msg_id(2) len(2) tlvs
-        if raw.len() < 11 {
+        // The reply's body follows the seven-octet header.
+        if raw.len() < 7 {
             return Ok(raw);
         }
-        let end = raw.len();
-        Ok(raw[11..end].to_vec())
+        Ok(raw[7..].to_vec())
     }
 }
 
 /// Parse a QMI TLV list into (type, value) pairs.
+///
+/// A TLV is type(1) then its little-endian length(2) then the value.
 pub fn tlvs(body: &[u8]) -> Vec<(u8, Vec<u8>)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i + 3 <= body.len() {
         let t = body[i];
-        let len = u16::from_be_bytes([body[i + 1], body[i + 2]]) as usize;
+        let len = u16::from_le_bytes([body[i + 1], body[i + 2]]) as usize;
         i += 3;
         if i + len > body.len() {
             break;
@@ -296,26 +363,20 @@ pub fn tlvs(body: &[u8]) -> Vec<(u8, Vec<u8>)> {
 pub fn result_ok(body: &[u8]) -> bool {
     for (t, v) in tlvs(body) {
         if t == 0x02 && v.len() >= 2 {
-            return u16::from_be_bytes([v[0], v[1]]) == 0;
+            return u16::from_le_bytes([v[0], v[1]]) == 0;
         }
     }
     false
 }
 
-/// Find the modem's QRTR node by probing the QMI services on candidate nodes.
+/// Name the QMI error the modem gave in a refusal, if it gave one.
 ///
-/// Returns the node that answers DMS — the modem is the only subsystem
-/// that hosts it, and any reply proves the service is registered there.
-pub fn find_modem(sock: &Socket) -> Option<u32> {
-    let mut probe = Client::new(sock, service::DMS);
-    for node in 1..=32u32 {
-        if node == sock.local_node() {
-            continue;
-        }
-        let ep = Endpoint { node, port: service::DMS as u32 };
-        if probe.ping(ep, 0x0001, &[], Duration::from_millis(300)) {
-            return Some(node);
-        }
-    }
-    None
+/// The result TLV (0x02) is result(2) then the error code(2); naming it
+/// says which refusal this was instead of only that the modem refused.
+pub fn error_code(body: &[u8]) -> u16 {
+    tlvs(body)
+        .iter()
+        .find(|(t, v)| *t == 0x02 && v.len() >= 4)
+        .map(|(_, v)| u16::from_le_bytes([v[2], v[3]]))
+        .unwrap_or(0)
 }
