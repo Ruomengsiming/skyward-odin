@@ -39,6 +39,13 @@ pub struct Haptics {
     resonance: String,
     /// Whether the driver is given the strength in the samples it plays.
     scale_samples: bool,
+    /// The samples the effect in the driver points into. The driver reads
+    /// them as it plays, not as they are uploaded, so they outlive the
+    /// upload that made them and are held until the next click replaces
+    /// them — a click whose buffer was dropped on its own would play
+    /// whatever the freed memory held, which reads as the driver's own
+    /// default waveform rather than the one made here.
+    held: Option<Vec<i8>>,
     /// The click playing, by its slot and its count, until it is taken
     /// away; a click taken away early by the next is not taken away again.
     playing: Arc<Mutex<Option<(i16, u64)>>>,
@@ -85,6 +92,7 @@ impl Haptics {
             strength: cfg.strength,
             resonance: cfg.resonance.clone(),
             scale_samples: cfg.scale_samples,
+            held: None,
             playing: Arc::new(Mutex::new(None)),
             clicks: 0,
         })
@@ -117,11 +125,11 @@ impl Haptics {
         lift_driver(&self.resonance);
         let effect = if ticks { &self.ticks } else { &self.click };
         // One retry: the queue can still be settling from the erase.
-        let loaded = match upload(&self.dev, effect, share, self.scale_samples) {
+        let loaded = match upload(&self.dev, effect, share, self.scale_samples, &mut self.held) {
             Ok(l) => l,
             Err(first) => {
                 std::thread::sleep(Duration::from_millis(4));
-                upload(&self.dev, effect, share, self.scale_samples).map_err(|e| {
+                upload(&self.dev, effect, share, self.scale_samples, &mut self.held).map_err(|e| {
                     anyhow!("load the click: {first}; retry: {e}")
                 })?
             }
@@ -236,13 +244,16 @@ struct Samples {
 /// highest voltage times the magnitude; where it is given the strength in
 /// the samples it plays, `scale_samples`, they are made that share of
 /// themselves and the magnitude is the full one.
-fn upload(dev: &File, click: &Click, share: f32, scale_samples: bool) -> Result<Loaded> {
+fn upload(dev: &File, click: &Click, share: f32, scale_samples: bool, held: &mut Option<Vec<i8>>) -> Result<Loaded> {
     let share = share.clamp(0.0, 1.0);
-    // Kept until the driver has copied what the effect points to.
-    let lighter = match click {
+    // The scaled copy is moved into `held`, which outlives this function,
+    // because the driver follows the pointer in the effect as it plays —
+    // not as the effect is uploaded.
+    let mut lighter = match click {
         Click::Samples { data, .. } if scale_samples => Some(scaled(data, share)),
         _ => None,
     };
+    let strength_in_samples = lighter.is_some();
     // The driver tells the two kinds apart by the length in bytes of what
     // the effect points to, and loads nothing for any other length, though
     // the upload still succeeds. For a waveform it keeps it reads the
@@ -258,14 +269,20 @@ fn upload(dev: &File, click: &Click, share: f32, scale_samples: bool) -> Result<
         Click::Samples { data, rate } => {
             samples.length = u32::try_from(data.len())?;
             samples.rate = *rate;
-            samples.data = lighter.as_deref().unwrap_or(data).as_ptr();
+            match lighter.take() {
+                Some(scaled) => {
+                    samples.data = scaled.as_ptr();
+                    *held = Some(scaled);
+                }
+                None => samples.data = data.as_ptr(),
+            }
             (std::mem::size_of::<Samples>(), (&mut samples as *mut Samples).cast::<i16>())
         }
     };
     let periodic = libc::ff_periodic_effect {
         waveform: FF_CUSTOM,
         period: 0,
-        magnitude: if lighter.is_some() { i16::MAX } else { (share * f32::from(i16::MAX)).round() as i16 },
+        magnitude: if strength_in_samples { i16::MAX } else { (share * f32::from(i16::MAX)).round() as i16 },
         offset: 0,
         phase: 0,
         envelope: libc::ff_envelope { attack_length: 0, attack_level: 0, fade_length: 0, fade_level: 0 },
