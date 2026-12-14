@@ -243,3 +243,75 @@ single thing to break next.
 - PowerShell eats `$(...)`, `$?` and quotes — push a script and run it on the
   device instead of inlining device shell.
 - `adb kill-server` breaks a running command chain; run it separately.
+
+---
+
+## 6. Golden sequence from a healthy Android boot (NEW 2026-12-14, strace)
+
+> Captured on the device in **system mode** by stracing `qcrilNrd` through an
+> airplane-mode off→on→off cycle. Raw trace: `E:\MiMoProject\mix4-twrp\qcril_trace.txt`
+> (253 KB), parsed timeline: `qcril_timeline.txt`, payloads: `qcril_payloads.txt`
+> (parsers: `parse_qcril_trace.py`, `dump_payloads.py` in the same folder).
+>
+> This is the **ground truth for what arms NAS** — the sequence §3/§4 were missing.
+
+### 6.1 The arm burst (sent immediately after DMS ONLINE, all SUCCESS)
+
+qcril's healthy order after `DMS 0x2E` (airplane off at 11:49:41):
+
+| # | Service | msgid | request TLVs (hex, no header) | note |
+|---|---|---|---|---|
+| 0 | DMS | `0x2d` | *(empty)* | get mode first (was `01` LOW_POWER) |
+| 1 | DMS | `0x2e` | `01010000` **+ `1005000000000000`** | **19-byte full message** — mode=0 plus a 5-byte TLV 0x10 of zeros. §4.1's crash used only the 4-byte form! |
+| 2 | NAS | `0x02` | `12010001` | never sent in §3 |
+| 3 | NAS | `0x70` | `0108000700000100000000` | never sent in §3 |
+| 4 | NAS | `0x03` | `100100011301000014010001150100011701000118010001190100001a0100001e0100001f0100012201000024010001270100012c01000030010000380100014c0100004d010000` | 18 boolean TLVs = indication registration |
+| 5 | NAS | `0x75` | `01010001` | never sent in §3 |
+| 6 | NAS | `0xcc` | *(empty)* | response carries `10 01 00 00` |
+| 7 | NAS | `0x4d` | *(empty)* | state poll; second reply flips `27 04 00 00→01` |
+
+Then `NAS 0xac` / `0x31` answer **err 74** for ~1 s (subscription not ready —
+**transient and normal**, seen even in the healthy system), `0x43` answers
+err 13, and within ~1 s serving system / home network fill in with 46011/CT.
+
+**Working hypothesis:** the §3 sequence (UIM 0x38 → WDS 0xAF/0xB0 → NAS 0x45)
+binds subscriptions but never runs this arm burst, so NAS stays
+`NOT_PROVISIONED (0x10)` on `0x25`. Retry err 74 per the plan doc (60×750ms).
+
+### 6.2 Exact DMS 0x2E payload (crash suspect)
+
+```
+qcril:  01 01 00 00  10 05 00 00 00 00 00 00      (19 bytes with header)
+ours:   01 01 00 00                                 (4 bytes — §4.1 crashed)
+```
+
+TLV 0x10 len=5 value=0000000000 — replicate exactly before concluding the
+ONLINE transition is inherently unsafe on this firmware.
+
+### 6.3 Other never-tried messages (later stages, for completeness)
+
+- `UIM 0x34` (52 B, at +3 s after attach starts) — not the arm, housekeeping
+- `WDS 0x27` (106 B) before dial — carries APN profile text
+  `ctnet@mycdma.cn` / `vnet.mobi` / `ctnet` — qcril writes/ensures the APN
+  profile before `WDS 0x20 StartNetworkInterface`
+- `DMS 0x73`/`0x74` — battery/packet-count housekeeping
+- `NAS 0x41`, `0x63`, `0x4f`, `0x6c` — GETs (signal/plmn state), poll after attach
+
+### 6.4 Revised experiment order (safer than §4.2)
+
+1. Bring-up per §3 + binds (UIM 0x38 only if `primary` is still `0xffff`)
+2. **Send the NAS arm burst only** (rows 2–7, same socket as the NAS 0x45
+   bind) — no DMS 0x2E yet, so no crash risk
+3. Poll `NAS 0x25` (retry err 74) — if SUCCESS, the hypothesis is confirmed
+4. Only then try `DMS 0x2E` with the **full 19-byte payload** for ONLINE
+5. Then the §4.2 data-path steps (plan doc Phase B: DPM/WDA SetDataFormat,
+   WDS 0xa2/0x4d, StartNetworkInterface with the APN profile)
+
+### 6.5 Corrections to earlier readings
+
+- `NAS 0x44` showing `000 00` happens in the **healthy system too** — it is
+  not evidence of "modem never hands NAS the IMSI". The real signal is
+  `NAS 0x25` → `NOT_PROVISIONED` vs SUCCESS.
+- `DMS 0x2E ONLINE + primary=0x0001` **coexists fine in the system** — the
+  §4.1 crash is specific to the custom bring-up path/payload, not an
+  inherent state conflict.
