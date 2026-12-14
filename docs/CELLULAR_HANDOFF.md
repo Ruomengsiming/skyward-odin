@@ -400,3 +400,53 @@ t6+:   mode=05  0x25=[01 00 10 00]  ← relocked after SSR
    (restore with `pdc_load <port> <ct_mbn> <id>` + select afterwards)
 3. Item 2 (EFS `mcfg_autoselect_by_uim`) stays on the list — dump
    `modem_fs1/fs2` from system (root) and inspect the IMGEFS1 image
+
+### 6.8 Round-3: qcril boot capture + five refuted hypotheses (2026-12-14)
+
+**Boot-sequence capture (the big asset):**
+- Straced `qcrilNrd` restart (kill + fast-attach, both pids): raw
+  `E:\MiMoProject\mix4-twrp\qcril_boot.txt` (1.1 MB), parsed timeline
+  `qcril_boot_timeline.txt`, payloads `qcril_boot_payloads.txt`.
+- Full NAS/UIM/DMS/WDS boot msgid sequences extracted. Line format is
+  `PID TIME call` (not time-first).
+
+**Differences from our replay, found and tested:**
+
+| # | Candidate | Evidence | Result |
+|---|---|---|---|
+| 1 | NAS 0x45 bind value: qcril sends `01010001`, we sent `01010000` | boot trace txn1 | tried both; no fix (0x25 polls work best with value0 per p3d) |
+| 2 | NAS 0x70 payload: boot=`010800`+8 zeros (11B); our old=`07000001...` | boot trace | fixed in replay; no fix |
+| 3 | NAS 0x03 indication register: boot version enables 7 more (19/1a/1e/2c/30/4c/4d=1) | boot trace | adopted; no fix |
+| 4 | **NAS 0x127 `01010000` — Xiaomi/HYDRA custom msgid** (radio log: `xiaomi_extend_nvefs.c`, `g_hydra_qmi_client_id`; sent only at qcril startup, NOT during airplane re-attach) | boot trace t=+4s | sent in P9/P10; **still crashed** |
+| 5 | WDS boot init: `0x94`, `0xa9:14010001`, `0xaf` value2→1, `0xa2` endpoint byte 01 vs 02 | boot trace | sent; no fix |
+| 6 | Dead indication ports (short-lived qmi_seq sockets) | theory | **REFUTED**: `nas_hold` kept a registered NAS socket open through the crash |
+| 7 | Missing modemst1 (sdf3) in recovery rmt_storage | fd compare | **ARTIFACT**: earlier `head -15` truncated the fd list; sdf3 IS open (p8 verified with RFS-first ordering) |
+| 8 | RFS startup race (modem loads before rmt_storage binds) | theory | **REFUTED**: 3s RFS-first ordering still crashed (p8) |
+| 9 | tftp_server cwd wrong (`/data/local/tmp` vs system's `/`) | fd/cwd compare | fixed to `/` in p10; **still crashed** |
+
+**Crash character (refined):**
+- Timing variance: 2–14 s after ONLINE (P6 with full faithful arm + holder
+  survived ~14 s — longest; most runs crash ~2 s).
+- Always `EX:kernel:0x0:enl2_dl:0x15c BADVA=0x0x CAUSE=0x7103` (NULL deref).
+- Live dmesg captured (p7): SSR clean, RFS recovers instantly, no AP-side
+  error preceding the EX line. `Ramdump: No consumers` — modem dump NOT
+  collected (enable a consumer for forensics if needed).
+- Autonomous: crash occurs even with NO traffic from us (between polls).
+
+**Full payload reference now archived** (see files above): NAS 0x6c 106B band
+SET, 0x03 boot-72B, dial WDS 0x20 61B (`ctnet@mycdma.cn` in TLV 0x17 —
+not 0x14 as the plan doc said), 0xa2/0x4d prep, UIM boot reads (0x39 AID
+queries etc. — qcril NEVER sends UIM 0x38), IMS(port101) 0x89 carries
+`Xiaomi_MIX_4_OS1.0.8.0.UKMCNXM`.
+
+**Next (in order):**
+1. **Full ordered boot replay**: parse `qcril_boot.txt` into a
+   (port, msgid, tlvhex) list and replay ALL sends in order with small
+   delays, then ONLINE — the only untried combination (we always replayed
+   subsets).
+2. Enable modem ramdump consumer → capture the enl2_dl dump → identify the
+   NULL pointer target (needs modem ELF + dump parser).
+3. IMS(port101) init messages (0x89/0x8f/0x90/0x98) if1 fails — xiaomi
+   modem may gate attach on IMS-service readiness.
+4. Compare `init.kernel.post_boot.sh` and clock/regulator sysfs state
+   recovery-vs-system around modem boot.
