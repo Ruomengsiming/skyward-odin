@@ -576,3 +576,31 @@ and NAS-like (0x20/0x21/0x24) msgids; NAS 0x20 empty on current NAS returns
    first mode0.
 3. Only after state=1: official `recovery cellular --apn ctnet` for
    rmnet/IP acceptance.
+
+
+### 6.11 Round-5 — user checklist executed (USIM switch + LTE force) (2026-12-14)
+
+User diagnosis: CSIM-active CT card + no re-scan after mode pref = classic
+"only CDMA" trap. Executed their order:
+
+| Step | Result |
+|------|--------|
+| 1. DMS 0x2d/0x2e online | set `010100001005000000000000` → SUCCESS; **get 0x2d while online → err 0x3a** (get disallowed in mode0, not a fault) |
+| 2. UIM GetCardStatus 0x2F | two apps: **CSIM** `a0000003431002…` (type4) + **USIM** `a0000000871002…` (type2). TLV 0x11=`020202` |
+| 2b. **UIM 0x38 USIM switch** | **SUCCESS** with handoff §2.1 payload `01020000011012000110a0000000871002ff86ff0389ffffffff` (session_type=0 + USIM AID). System-boot TLVs `15010001…` → our client err 0x11 (wrong payload for this purpose — that set is something else) |
+| 3. NAS 0x33 mode=LTE | **SUCCESS**; GET 0x34 confirms `TLV 0x11 = 0010` (LTE-only). Separate TLVs required (`1102001000` then `19010000`); combined hex → err 0x01 |
+| 4. offline→online rescan | mode2/mode0 set SUCCESS; **0x24 stays state=2 rat=0x02 (CDMA_1X_EVDO)** for 15+ s |
+| 5. NAS 0x3C scan / 0x3D register | **err 0x47 / 0x5e** in mode5 and mode0 — dead ends (system boot never sends 0x3C/0x3D either; it relies on auto-attach after mode 1→0) |
+| PDC | 0x20 register SUCCESS; **0x27 Activate SUCCESS** + indication; **0x23 SetSelected still fails** (handoff `01150014<20B>` → 0x01; boot `16040001000000` → 0x11) |
+
+Official `recovery cellular` (built-in set_online + wait_registered) now reports
+**`not registered in time: SEARCHING CDMA_1X_EVDO`** (was opaque ERR_70 at dial).
+Still `enl2=2` on ONLINE; no rmnet.
+
+**Takeaway:** USIM switch works but does **not** move RAT search off CDMA.
+LTE mode_pref is stored (0x34 readback) but serving system stays HDR/CDMA.
+Auto-attach after ONLINE still hits `enl2_dl` (often after USIM primary=0x0001
+is set — matches §4 crash matrix ONLINE×primary). Scan/register msgs unused by
+system qcril. Next: why auto-attach crashes with primary bound (system does
+mode1→0 with a message set we may still be missing), or ramdump symbolicate
+PC=0xc0821af0, or MBN SetSelected format.
