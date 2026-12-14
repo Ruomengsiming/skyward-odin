@@ -604,3 +604,26 @@ is set — matches §4 crash matrix ONLINE×primary). Scan/register msgs unused 
 system qcril. Next: why auto-attach crashes with primary bound (system does
 mode1→0 with a message set we may still be missing), or ramdump symbolicate
 PC=0xc0821af0, or MBN SetSelected format.
+
+
+### 6.12 Round-5b — PLMN 460/11 set, fast-dial race, still SEARCHING (2026-12-14)
+
+**NAS 0x44 with PLMN works** (payload `010400cc010b001001000115010008`):
+reply includes `CHN-CT` / `46011` — modem accepts China Telecom home PLMN.
+
+**NAS 0x4d / 0x43 / 0x4e** return rich system-info including ASCII `46011`
+and TLV `0x19` starting `01 04 01 02…` (possibly state=1 hint) — modem knows
+the CT network. Unsolicited `0x4e`/`0x51` indications also carry this data.
+
+**Fast-dial race** (mode0 → PLMN → WDS dial within 1.5 s): prep all SUCCESS;
+`0xaf` SUCCESS; **`0xa2` often err 0x03**; **`0x20` still err 0x46**;
+`enl2=2`. `reg_dial` poll saw only short n=14 replies (query answers lack
+TLV 0x01 — only **indications** carry serving-system TLV); never state=1.
+
+After one SSR, **`sim=Absent`** until re-init — always re-run bring-up after
+crash.
+
+**Still blocked:** state stays SEARCHING CDMA_1X_EVDO; dial 0x46; enl2 crash.
+USIM bind + PLMN + LTE pref + PDC activate all succeed but do not produce
+REGISTERED. Next: parse indications (type 0x04) for state, or symbolicate
+enl2_dl, or find the missing mode1→0 message set.
