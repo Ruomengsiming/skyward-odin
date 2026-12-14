@@ -627,3 +627,19 @@ crash.
 USIM bind + PLMN + LTE pref + PDC activate all succeed but do not produce
 REGISTERED. Next: parse indications (type 0x04) for state, or symbolicate
 enl2_dl, or find the missing mode1→0 message set.
+
+
+### 6.13 Round-5c — state=2 is stable; 0x4d TLV0x19=1 is not WDS-ready (2026-12-14)
+
+- \s24_dial\: poll NAS 0x24 TLV01 for 20 s after ONLINE — **st stays 2** the
+  whole window (never 1/5); dial → **err 0x46**; then enl2 crash.
+- \d4_dial\: 0x4d TLV0x19 first byte hits **1 at t=600 ms** (n=165, contains
+  46011) but WDS still **0x46** — that byte is **not** registration-ready.
+- Sometimes ONLINE+SEARCHING is **stable ≥12 s without crash** (ind_dial);
+  crash is a separate intermittent fault, not the only blocker.
+- Prep chain all SUCCESS: USIM 0x38 AID bind, NAS 0x33 LTE, NAS 0x44 CHN-CT,
+  NAS 0x45. Serving system remains SEARCHING CDMA_1X_EVDO.
+
+**Conclusion:** configuration is as good as we can make it from QMI; the modem
+simply never completes registration in recovery. Remaining levers: enl2
+symbolicate, environment diff vs system, or MBN/EFS.
