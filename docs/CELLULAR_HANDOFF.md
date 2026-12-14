@@ -856,3 +856,27 @@ prep: UIM 0x38, NAS 0x33 LTE, 0x44 PLMN, 0x45 bind
 DMS mode1 then mode0; arm 0x02/70/03/75/cc/4d
 # state=1; dial still 0x46 — next lever
 ```
+
+
+**System dial window (14:21:57) vs ours — still 0x46 at state=1**
+
+System before successful `WDS 0x20` (RX SUCCESS + handle):
+- `NAS 0x44` PLMN last byte **`0c`** (ours usually `08`)
+- `NAS 0x41`, `NAS 0x03` variants
+- **`WDS 0x4a` `010300000001`**
+- **`WDS 0xa2` SUCCESS** — **ours always err 0x03**
+- `WDS 0xaf` SUCCESS; `WDS 0x4d` with `01010004` / `01010006`
+- `WDS 0x22`; `NAS 0x6c`; profile sweep `0x2a/0x2b`
+- Then `0x20` form1 (`16=3`+APN) and form2 (`16=0`)
+
+Our exact replay of that list still **0x46**. `0xa2` still **0x03**.
+
+**0x31 now succeeds** (`n=43`, TLV01=`01 08 7a 00 3a 07` state=1).
+
+**Recovery recipe (modem up + state=1):**
+1. `insmod start_modem.ko` → `echo 1 > /sys/kernel/boot_adsp/boot`
+2. Wait modem ONLINE; complete IPA firmware → `rmnet_ipa0`
+3. UIM 0x38 + NAS LTE/PLMN/0x45; DMS mode1→mode0; arm `0x02/70/03/75/cc/4d`
+4. `recovery cellular --regstate` → **REGISTERED**; dial → still **QMI_ERR_70**
+
+**Next lever for 0x46:** make `WDS 0xa2` SUCCESS; or PS/data bearer down while CS state=1 (CDMA vs LTE).
