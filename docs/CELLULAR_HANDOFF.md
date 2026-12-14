@@ -769,3 +769,42 @@ single blocker for `recovery cellular` acceptance.
 
 **Scripts:** run_mode10.sh, scan_dial.c (skip mode0 if already ONLINE;
 same-socket binds; 0x32 then long 0x31).
+
+
+### 6.19 Round-5i — dial can return SUCCESS; tool loss / modem stuck (2026-12-14)
+
+**Wins**
+- Same-socket `scan_dial`: mode check → **mode1 then mode0** if mode=5 (system path).
+- Arm after mode0 with EAGAIN retry → **0x4d TLV 0x27 = 01** reliably by try 2.
+- When arm is clean, **0x24 carries PLMN 46011** (TLV 0x12/0x27 = `cc 01 0b 00 00`).
+- **WDS 0x20 dial once returned res=0 err=0** (SUCCESS) while NAS still st=2 —
+  but **enl2 SSR immediately after**; no rmnet; WDS 0x21/0x2d then lose handle.
+- `0x32` SUCCESS does not move state. `0x31` still err 0x4a.
+
+**Failures / traps**
+- **WDA SetDataFormat after ONLINE** (svc 0x2b port 1): reply OK but **DMS/NAS
+  stop answering** (qmi_replay stuck D-state). Do **not** send WDA while ONLINE
+  until order is re-verified.
+- **CSIM UIM 0x38** (AID `a0000003431002...`) → **err 0x03**; USIM still works.
+- **Mode is not sticky**: idle seconds → DMS mode reads 5 again (enl2=0).
+  Heartbeat `0x4d/0x43/0xac` added to poll loop.
+
+**Tooling loss after `recovery reboot recovery`**
+- `/data/local/tmp` wiped: **`modem_loader.ko`, `qmi_seq`, `qmi_q7`, `qmi_ind` gone**;
+  host copies also missing. Sources still: `scan_dial.c`, `qmi_replay.c`, `qrtr_enum.c`.
+- Rebuilt `modem_loader.ko` via `modem_loader.c` + `mkko.py` (CRC from
+  `adsp_loader_dlkm` `module_layout=0x1e5b7ab7`, `subsystem_get_with_fwname=0x212d5362`).
+  Load fails: **`disagrees about version of symbol module_layout`** — and **stock
+  `apr_dlkm.ko` fails the same way** with flags=0; `finit_module` flags=3 also
+  **ENOEXEC** for stock `clk-dummy.ko`. Module loading is currently broken in
+  this recovery (rmnet_* still up from boot).
+- **unbind/bind `subsys-pil-tz`**: `Unable to request proxy unvote IRQ: -16`
+  (known IRQ conflict). **modem left OFFLINING / device unbound.**
+
+**Next (in order)**
+1. Restore a loadable `modem_loader.ko` (or fix finit_module ENOEXEC) → modem ONLINE.
+2. Keep mode1→0 + arm until `0x27=01` + PLMN in 0x24; heartbeat during wait.
+3. Re-test dial **without** WDA; if SUCCESS again, immediately poll WDS 0x22 +
+   rmnet before enl2 (tight loop in `scan_dial`).
+4. Do not unbind `subsys-pil-tz`; do not WDA while ONLINE; avoid recovery reboot
+   unless tools are pushed again.
