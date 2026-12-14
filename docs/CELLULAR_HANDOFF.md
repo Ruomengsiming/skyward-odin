@@ -527,3 +527,52 @@ RX log), `slice_test.sh`, `ports_v2.txt`.
    or try mode0 with LTE+NR disabled via different 0x6c TLV set.
 3. Investigate err 0x46 independently (may be APN type / profile / PDC
    MBN) once REGISTERED is achievable.
+
+
+### 6.10 Round-4b — microdump, system window replay, PDC 0x23 still blocked (2026-12-14)
+
+**Modem microdump captured** (`/dev/ramdump_microdump_modem`; enable
+`/sys/module/subsystem_restart/parameters/enable_ramdumps=1`; hold the
+device open across the crash — full `/dev/ramdump_modem` still reports no
+consumer / rc=-32):
+- File: `E:\MiMoProject\mix4-twrp\dump_micro.bin` (4352 B)
+- Confirms: `MPSS.HI.4.3.c2-00125` `lahaina.genma1x`, thread `enl2_dl`,
+  BADVA=0, offset 0x15c, PC=0xc0821af0 LR=0xd8abe0fc, full register +
+  stack dump present. No modem ELF symbols on device (modem.b00… only).
+
+**System mode0→dial window replayed verbatim** (417 msgs / 8.56 s from
+`qcril_boot.txt` 14:21:48.869→57.432): still **CRASH** ~10 s in, never
+`REGISTERED`, no rmnet. Window mix: UIM 274 + NAS 108 + WDS 24 + DMS 7.
+
+**PDC 0x23 format progress:**
+- Boot uses TLV **type 0x16, len 4, u32** (`16040001000000` / `…0200…` /
+  `…0300…`) plus a 76-byte long form (TLVs 0x12/13/14/15).
+- `pdc_set clear` type 0x01 → err 0x01; type 0x16 value 0 → err 0x11;
+  long form → err 0x11. **Clear/deselect still unsolved**; CT MBN stays
+  selected. Short-form select 1/2/3 also err 0x11 from our client.
+
+**Registration never reaches state=1:** every mode0 run ends
+`SEARCHING (state=2) CDMA_1X_EVDO (rat=2)` then enl2_dl crash in 2–14 s.
+`0x25` does flip to SUCCESS (460/CT) inside the window. Dial while
+SEARCHING is always `QMI_ERR_70 (0x46)` (official cellular too).
+
+**Also tried (all still crash or fail):**
+- System-like mode1→0 with TLV 0x10 + UIM 0x38 first
+- mode1 soak 8 s then mode0
+- NAS 0x6c CDMA-only (`1102004100`) before/during mode0
+- Dial (WDS 0x20) before mode0
+- Long 18 s window with dial at 6/9/12/15 s
+- p77-style 0x21 flood to UIM and to NAS (NAS 0x21 → err 0x01)
+
+**Port 77 identity still ambiguous** (boot): mixed UIM-like (0x76/0x47/0x39)
+and NAS-like (0x20/0x21/0x24) msgids; NAS 0x20 empty on current NAS returns
+`0102008000` (signal) — not the same TLV shape as boot port77 0x20.
+
+**Revised next (blocking acceptance):**
+1. Break SEARCHING→crash: modem ELF + microdump stack to symbolicate
+   PC=0xc0821af0, or a working PDC clear (solve 0x23 TLV 0x16 value-0 /
+   long-form) to drop CT MBN.
+2. Environment diff recovery-vs-system (clock/post_boot/SELinux) around
+   first mode0.
+3. Only after state=1: official `recovery cellular --apn ctnet` for
+   rmnet/IP acceptance.
