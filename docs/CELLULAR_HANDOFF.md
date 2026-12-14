@@ -503,3 +503,27 @@ suppressed-attach ONLINE experiment.
 **Tooling:** `qrtr_lookup` (stock), `identify_ports.py`,
 `parse_ports.py`, `gen_replay.py` v2, `qmi_replay` (drain counter +
 RX log), `slice_test.sh`, `ports_v2.txt`.
+
+
+**Follow-up (same round, after §6.9 write-up):**
+- After no-0x2E survive: mode=5, NAS 0x25 = NOT_PROVISIONED (0x10),
+  NAS 0x24 = SEARCHING CDMA_1X_EVDO, SIM Ready. Official
+  ecovery cellular --apn ctnet\ runs **without crash** but dial fails
+  \QMI_ERR_70 (0x46)\ — same error as our WDS 0x20.
+- Race mode0 → 0x25 within 1 s: **0x25 SUCCESS** with
+  \mcc/mnc=460/11 name=CT\ (real China Telecom), still SEARCHING on
+  0x24; WDS 0x20 again **err 0x46**; then enl2_dl crash. Window is real
+  but dial needs REGISTERED (state=1), not just 0x25 SUCCESS.
+- NAS 0x6c mode-preference CDMA-only (H2004100\) before mode0:
+  **still crashed** — preference did not stop the attach/L2 path.
+- Official cellular dial TLV uses **0x14 APN** + 0x19 dual-IP; boot
+  payload uses **0x17 APN**; both give err 0x46 while SEARCHING →
+  error is registration state, not APN TLV layout.
+
+**Revised next:**
+1. Get REGISTERED (state=1) inside the 4–6 s window — poll 0x24 every
+   200 ms after mode0; dial the instant state=1.
+2. If always SEARCHING→crash before REGISTERED: ramdump enl2_dl (next #2)
+   or try mode0 with LTE+NR disabled via different 0x6c TLV set.
+3. Investigate err 0x46 independently (may be APN type / profile / PDC
+   MBN) once REGISTERED is achievable.
