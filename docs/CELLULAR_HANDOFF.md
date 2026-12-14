@@ -315,3 +315,32 @@ ONLINE transition is inherently unsafe on this firmware.
 - `DMS 0x2E ONLINE + primary=0x0001` **coexists fine in the system** — the
   §4.1 crash is specific to the custom bring-up path/payload, not an
   inherent state conflict.
+
+### 6.6 Experiment results (recovery, 2026-12-14, scripts `/data/local/tmp/cell_p1.sh` / `cell_p2.sh`)
+
+**Phase 1 — arm burst in mode 5, no DMS 0x2E (zero crash risk):**
+- Bring-up, UIM 0x38, WDS 0xAF/0xB0, NAS 0x45 bind: all SUCCESS
+- All six arm messages (`0x02/0x70/0x03/0x75/0xcc/0x4d`): **SUCCESS**, crash# stayed 0
+- `NAS 0x24` improved vs §4: now `TLV 0x01 = 02 02 02 00 01 00` (was `srv_status = 0`)
+- **`NAS 0x25` still `err=0x10 NOT_PROVISIONED`** (6 polls, 1 s apart)
+- ⇒ the arm burst is **necessary but not sufficient while mode = 5**
+
+**Phase 2 — DMS 0x2E with qcril's exact 19-byte payload:**
+- `0x2e:010100001005000000000000` → immediate reply **SUCCESS**
+- **Modem SSR'd anyway** (crash# 0 → 1); the post-transition mode query got no
+  answer; after restart `0x25` still NOT_PROVISIONED (binds/primary reset)
+- ⇒ the §4.1 crash is **not a payload problem**: the 5→0 ONLINE transition
+  itself dies in this bring-up context, deferred until L2/RRC setup
+  (matches `enl2_dl`). qcril's system-side success uses **mode 1→0**
+  (airplane cycle), never 5→0.
+
+**Revised next steps (in order):**
+1. **§4.2 item 1**: clear PDC selection (`0x23 SetSelected` `01010000`) →
+   re-run ONLINE → if the crash stops, the CT MBN is the trigger; then pick
+   a matching/stock MBN or let `mcfg_autoselect_by_uim` run
+2. Try a mode ladder instead of 5→0: `0x2e` to mode 1 (LOW_POWER) first,
+   then mode 0 — mirrors the system's 1→0 path
+3. Test the **stock kernel modem boot**: reboot recovery, start ONLY
+   `tftp_server` + `rmt_storage` (no `modem_loader.ko`), wait, and check
+   `DMS 0x2D` — if the kernel PIL path yields mode 0 directly, the whole
+   custom-loader detour (and its mode-5 state) may be avoidable
