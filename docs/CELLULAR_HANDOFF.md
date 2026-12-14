@@ -440,13 +440,66 @@ queries etc. — qcril NEVER sends UIM 0x38), IMS(port101) 0x89 carries
 `Xiaomi_MIX_4_OS1.0.8.0.UKMCNXM`.
 
 **Next (in order):**
-1. **Full ordered boot replay**: parse `qcril_boot.txt` into a
-   (port, msgid, tlvhex) list and replay ALL sends in order with small
-   delays, then ONLINE — the only untried combination (we always replayed
-   subsets).
+1. ~~**Full ordered boot replay**~~ — **DONE §6.9**: still crashes when
+   the sequence includes `DMS 0x2E`; **survives without it**.
 2. Enable modem ramdump consumer → capture the enl2_dl dump → identify the
    NULL pointer target (needs modem ELF + dump parser).
-3. IMS(port101) init messages (0x89/0x8f/0x90/0x98) if1 fails — xiaomi
-   modem may gate attach on IMS-service readiness.
+3. ~~IMS(port101) init messages~~ — included in replay v2 (§6.9); crash
+   unchanged → not the missing piece.
 4. Compare `init.kernel.post_boot.sh` and clock/regulator sysfs state
    recovery-vs-system around modem boot.
+5. **NEW**: ONLINE with LTE attach suppressed (NAS 0x6c band mask without
+   LTE / data-call disabled during mode 0) — test if enl2_dl is
+   attach-specific.
+6. **NEW**: stay mode 5 after the surviving no-0x2e replay; attack
+   `NOT_PROVISIONED` with the wider v2 arm set (safe, no 0x2E).
+
+### 6.9 Round-4 — QRTR table + full ordered replay (2026-12-14)
+
+**QRTR service discovery solved** (was blocking unknown-port replay):
+- Stock `/data/local/tmp/qrtr_lookup <svc_hex> [maxnode]` works in
+  recovery. Query = 20 B `type=10 NEW_LOOKUP` to node0/port
+  `0xfffffffe`, then listen for `type in {3,4}` SERVER broadcasts (our
+  old HELLO used type=1 — wrong, no reply).
+- Full live table: `docs/qrtr_servers_recovery.txt` (70 servers).
+  Key ports (**move across SSR — always re-lookup**):
+  | svc | name | port |
+  |-----|------|------|
+  | 0x01 | WDS | 60 |
+  | 0x02 | DMS | 66–71 (varies) |
+  | 0x03 | NAS | 56 |
+  | 0x0b | UIM | 59 |
+  | 0x24 | PDC | 25 |
+  | 0x31 | IMSA | 27 |
+- Boot-trace ports by msgid signature (session-local):
+  `74=NAS, 78=WDS, 89=DMS, 88=UIM(0x38), 92=PDC(0x23/0x28),
+  101=IMS(0x89 Xiaomi id), 18=IMS bulk 0x02`. Old `KNOWN` missed
+  92/88/101; device `ports.txt` had stale `DMS 67` → round-3 had
+  238 send fails.
+
+**Replay v2** (`docs/replay_spec_v2.txt`, 1875 msgs / 24.4 s):
+- Adds PDC 117 + IMS 74 + extra UIM/NAS vs round-3's 1506.
+- `qmi_replay` now **counts drain replies** (round-3 `replies=0` was
+  an accounting bug — replies arrive during send-phase drain).
+- With `DMS 0x2E`: sent=1875 bad≈40–64 **drain_replies≈1820**, then
+  **same enl2_dl crash**. All services answer (DMS/UIM/WDS/PDC/IMS RX).
+- Time-slices 0–3/3–6/6–12 s survive alone; crash needs ONLINE window
+  or the full sequence.
+
+**Controlled isolation (key result):**
+| variant | msgs | result |
+|---------|------|--------|
+| full replay v2 (with 0x2E) | 1875 | **CRASH** enl2_dl |
+| full replay **minus all `DMS 0x2E`** | 1864 | **SURVIVED** (1860 replies) |
+| mode ladder after no-0x2E (`0x2e`→1 then →0) | 5 | **CRASH** |
+| single-service 12–14 s slices | ≤98 | survive alone (flaky) |
+
+⇒ **Missing boot messages are NOT the root cause** (round-3 next-step #1
+refuted). Crash is bound to the **ONLINE / auto-attach transition** after
+bring-up (matches §6.7). Surviving bring-up without `0x2E` leaves modem
+in mode 5 with services live — safe platform for mode-5 work or a
+suppressed-attach ONLINE experiment.
+
+**Tooling:** `qrtr_lookup` (stock), `identify_ports.py`,
+`parse_ports.py`, `gen_replay.py` v2, `qmi_replay` (drain counter +
+RX log), `slice_test.sh`, `ports_v2.txt`.
