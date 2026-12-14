@@ -18,7 +18,8 @@ use skyward_net::iface;
 use skyward_net::qmi::{self, service, Client, Endpoint, Socket};
 
 /// How long to wait for a QMI reply before calling the service absent.
-const REPLY: Duration = Duration::from_millis(800);
+/// StartNetworkInterface can take >1 s while the modem is still attaching.
+const REPLY: Duration = Duration::from_millis(3000);
 
 /// How long to wait for the modem to register after its PIN is entered.
 const REGISTER: Duration = Duration::from_secs(20);
@@ -106,6 +107,46 @@ impl Modem {
         }
         // No state TLV: treat a successful result as ready.
         Ok(if qmi::result_ok(&body) { Sim::Ready } else { Sim::Absent })
+    }
+
+    /// Set DMS operating mode (0 = ONLINE) with qcril's 12-byte payload
+    /// (mode u8 + TLV 0x10 five zero bytes). Needed before a data call:
+    /// the modem sits in mode 5 after bring-up and will not register.
+    pub fn set_online(&self) -> io::Result<()> {
+        // qcril's exact 12-byte ONLINE payload: mode=0 + TLV 0x10 (5 zero bytes)
+        let content = [
+            0x01, 0x01, 0x00, 0x00, // mode ONLINE
+            0x10, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut c = Client::new(&self.sock);
+        let body = c
+            .request(self.dms, 0x002e, &content, REPLY)
+            .map_err(|e| wrap(e, "DMS SetOperatingMode"))?;
+        if qmi::result_ok(&body) {
+            Ok(())
+        } else {
+            Err(refused("the modem refused ONLINE", &body))
+        }
+    }
+
+    /// Poll NAS GetSystemInfo until registration state is REGISTERED (1)
+    /// or REGISTERED_ROAMING (5), or the deadline passes.
+    pub fn wait_registered(&self, max: Duration) -> io::Result<String> {
+        let until = Instant::now() + max;
+        let mut last = String::from("unknown");
+        loop {
+            last = self.registration().unwrap_or_else(|e| format!("refused: {e}"));
+            if last.starts_with("REGISTERED") {
+                return Ok(last);
+            }
+            if Instant::now() >= until {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("not registered in time: {last}"),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
     }
 
     /// Ask the modem where it stands with the network.
@@ -438,6 +479,24 @@ pub fn connect(apn: &str, pin: Option<&str>) -> io::Result<String> {
     } else {
         sim
     };
+
+    // Mode 5 (after modem_loader) will not register or accept a data call.
+    // Drive ONLINE, then wait for REGISTERED before dialing — WDS returns
+    // QMI_ERR_70 while the serving system is still SEARCHING.
+    let _ = modem.registration(); // best-effort warm-up
+    if let Err(e) = modem.set_online() {
+        // Already online is fine; anything else is fatal enough to report.
+        if !e.to_string().contains("0x") {
+            return Err(e);
+        }
+    }
+    match modem.wait_registered(Duration::from_secs(20)) {
+        Ok(_) => {}
+        Err(e) => {
+            // Surface the state we reached; dial would only fail with ERR_70.
+            return Err(e);
+        }
+    }
 
     let ifname = modem.dial(apn, sim)?;
     modem.address(&ifname)?;

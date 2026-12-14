@@ -643,3 +643,25 @@ enl2_dl, or find the missing mode1→0 message set.
 **Conclusion:** configuration is as good as we can make it from QMI; the modem
 simply never completes registration in recovery. Remaining levers: enl2
 symbolicate, environment diff vs system, or MBN/EFS.
+
+
+### 6.14 Round-5d — correct NAS msgids, long CDMA wait, WDA format still blocked (2026-12-14)
+
+**Msgid corrections:**
+- **0x32 = InitiateNetworkRegister** (not 0x3D). Empty/`01010000` (automatic)
+  and manual variants all return SUCCESS but **do not change state**.
+- **0x31** (scan?) → err **0x4a**; 0x3C/0x3D were wrong ids (0x47/0x5e).
+- 0x34 readback sometimes shows mode_pref **0x007f** (all modes) after stray
+  0x33 probes — re-assert LTE-only before ONLINE.
+
+**Long CDMA wait (no USIM switch, 40 s after ONLINE):**
+- First ~8x `0x24`: state=2 with full CT (460) data
+- Then **`0x24` → err 0x29 (41)** repeatedly → **enl2 crash**
+- Never state=1; final regstate still SEARCHING CDMA_1X_EVDO
+
+**WDA SetDataFormat (svc 0x1a port62):** msgids 0x20/0x21/0x22/0x30 exist
+(err 0x01 = malformed) but no payload variant accepted yet. 0x00/0x01/0x10
+→ 0x47 unknown.
+
+**Takeaway:** automatic register is accepted but inert; modem either stays
+SEARCHING or dies with 0x29+enl2. Still no REGISTERED → no dial → no rmnet.
