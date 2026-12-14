@@ -880,3 +880,28 @@ Our exact replay of that list still **0x46**. `0xa2` still **0x03**.
 4. `recovery cellular --regstate` → **REGISTERED**; dial → still **QMI_ERR_70**
 
 **Next lever for 0x46:** make `WDS 0xa2` SUCCESS; or PS/data bearer down while CS state=1 (CDMA vs LTE).
+
+
+**6.20b — 0x46 root cause lead: true_service_status stuck at 2 (2026-12-15)**
+
+`NAS 0x24` TLV01 = `01 02 01 02 01 08` (6 bytes):
+- byte0 = **srv_status = 1** (CS REGISTERED) — matches `state=1`
+- byte1 = **true_service_status = 2 (SEARCHING)** — **PS/packet service never attaches**
+- byte2 = preferred_data_path = 1
+- rest: `02 01 08` (rat-ish / band)
+
+`GetSysInfo 0x4d` TLV 0x14 = `02 00 00` (also looks like data reg SEARCHING).
+
+`0x31` scan still succeeds (cell visible; 0x43 shows LTE-like EARFCN 408 / 1850 MHz)
+but true_service stays **2** for 30s+ across mode1→0 cycles, manual `0x32`,
+mode_pref reset, heartbeats (`0x41/43/4f/63/6c`), UIM re-`0x38`.
+
+Dial `WDS 0x20` → **0x46** whenever true_service=2. Empty APN / profile /
+system-exact TLVs all 0x46. `0xa2` still err 0x03 (system gets SUCCESS).
+
+`rmnet_ipa0` was UP then **operstate=down** later — bring up before dial.
+
+**Next:** complete **PS/data attach** (true_service 2→1), not CS register.
+Levers: LTE-specific attach TLVs on `0x32`; confirm mode_pref applies after
+mode0; check if recovery RF/MBN blocks EPS attach; respond to NAS type-0x04
+if any are requests; UIM 0x39 dual-AID activate like system port77.
