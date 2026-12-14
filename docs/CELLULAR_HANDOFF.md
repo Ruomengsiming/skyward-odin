@@ -715,3 +715,15 @@ Immediate mode0 → dial still 0x46 (state=2).
 
 **Conclusion:** 0x46 is registration gating. Getting `state=1` remains the
 single blocker for `recovery cellular` acceptance.
+
+
+### 6.17 Round-5g — NAS 0x31 is network scan; system shows registered cells (2026-12-14)
+
+- System TX for **NAS 0x31 = empty**; RX mostly **err 0x4a** (busy) but
+  **some succeed n=43**: TLV01 = `01 08 7a 00 3a 07` / `01 0c fa 00 3a 07`
+  — **state=1**, last byte **0x0c = NR5G** (matches handoff ONLINE signature).
+- So **system does complete registration**; scan results carry state=1.
+- Our 0x31 after mode0: often err 0x03/0x4a; a burst of probes during ONLINE
+  **crash-looped the modem (enl2 count=8)** — do not spray SETs while ONLINE.
+- Profiles exist (ctnet); dial still 0x46 until state=1.
+- **Single blocker remains: get state=1 in recovery without crashing.**
