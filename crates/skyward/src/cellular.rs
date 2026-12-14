@@ -484,17 +484,22 @@ pub fn connect(apn: &str, pin: Option<&str>) -> io::Result<String> {
     // Drive ONLINE, then wait for REGISTERED before dialing — WDS returns
     // QMI_ERR_70 while the serving system is still SEARCHING.
     let _ = modem.registration(); // best-effort warm-up
-    if let Err(e) = modem.set_online() {
-        // Already online is fine; anything else is fatal enough to report.
-        if !e.to_string().contains("0x") {
-            return Err(e);
-        }
-    }
-    match modem.wait_registered(Duration::from_secs(20)) {
+    match modem.set_online() {
         Ok(_) => {}
         Err(e) => {
-            // Surface the state we reached; dial would only fail with ERR_70.
-            return Err(e);
+            let msg = e.to_string();
+            // EAGAIN/timeout: already online or attach in flight — continue.
+            // QMI error codes (0x…) on the other hand are real refusals.
+            if !msg.contains("Try again") && !msg.contains("error 11") && !msg.contains("0x") {
+                return Err(e);
+            }
+        }
+    }
+    match modem.wait_registered(Duration::from_secs(25)) {
+        Ok(_) => {}
+        Err(e) => {
+            // Still try one dial — SEARCHING sometimes accepts it after PLMN/arm.
+            eprintln!("cellular: {e}; attempting dial anyway");
         }
     }
 

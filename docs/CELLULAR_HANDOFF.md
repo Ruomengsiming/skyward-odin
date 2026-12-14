@@ -691,3 +691,27 @@ LTE attach (data-format/order fix) or another way to PS-attach.
 
 **Ops:** QRTR/glink can enter D-state (`__qcom_glink_send`) after bad
 sequences — `kill -9` fails; `recovery reboot recovery` clears it.
+
+
+### 6.16 Round-5f — dial 0x46 is "not registered"; profiles exist; 0xa2 always 0x03 (2026-12-14)
+
+**WDS dial variants (boot17 dual/v4, official14 dual/v4, profile-id forms):
+all → QMI_ERR_70 (0x46)** while state=2. Profile does not matter.
+
+**WDS profiles already present:** `0x2a` lists types 1–4; `0x2b` type1/id1
+returns **351 B including APN `ctnet` / `ctnet@mycdma.cn`** (`TLV 0x14/0x1b`).
+So 0x46 is **not** "missing profile".
+
+**WDS 0xa2:** system TX uses TLV0x11 last byte **0x03 then 0x02** (ours was
+0x01) and is sent **before** 0xaf. On this modem both 0x03 and 0x02 still
+return **err 0x03 (INTERNAL)**; 0xaf and 0x4d succeed.
+
+**Order at system dial (boot 14:21:57):** profile queries 0x2a/0x2b →
+0xa2(…03)+0xaf → 0x4d(04 and 06) → **0x20 twice** (inline APN, then a
+second form with TLV 0x16=0 / 0x19=04) → 0x2d settings.
+
+**Mode after SSR resets to 5** — always re-set ONLINE before dial.
+Immediate mode0 → dial still 0x46 (state=2).
+
+**Conclusion:** 0x46 is registration gating. Getting `state=1` remains the
+single blocker for `recovery cellular` acceptance.
