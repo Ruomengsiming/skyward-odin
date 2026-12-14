@@ -665,3 +665,29 @@ symbolicate, environment diff vs system, or MBN/EFS.
 
 **Takeaway:** automatic register is accepted but inert; modem either stays
 SEARCHING or dies with 0x29+enl2. Still no REGISTERED → no dial → no rmnet.
+
+
+### 6.15 Round-5e — WDA SetDataFormat found on svc 0x2b; order matters (2026-12-14)
+
+**WDA SetDataFormat lives on svc `0x2b` port 1** (not 0x1a):
+payload `10010000110100011201000013010000` → **SUCCESS** + indication
+`04010020000000`. (Probe across all ports; 0x1a returned malformed.)
+
+**Order is critical:**
+- WDA format **before** `DMS 0x2e` ONLINE → **mode0 fails err 0x3c (60)**;
+  subsequent NAS sends get `errno` (glink may wedge → `reboot recovery`).
+- mode0 **alone** (no WDA): can hold **14 s+ SEARCHING without enl2**
+  (baseline run). Short `0x24` form `020202000100`.
+- WDA format **after** ONLINE: format OK, but follow-on NAS/WDS often get
+  no replies in the same batch.
+
+**CDMA-only pref (`1102004100`) + ONLINE:** **enl2=0 for 20 s** (LTE L2
+path avoided) but still `state=2`, short responses without 460 data — no
+CDMA cell completes registration (likely no usable CDMA network).
+
+**Implication:** `enl2_dl` crash tracks **LTE/all-mode attach**, not ONLINE
+itself. CDMA-only avoids the crash but cannot register. Need either a safe
+LTE attach (data-format/order fix) or another way to PS-attach.
+
+**Ops:** QRTR/glink can enter D-state (`__qcom_glink_send`) after bad
+sequences — `kill -9` fails; `recovery reboot recovery` clears it.
