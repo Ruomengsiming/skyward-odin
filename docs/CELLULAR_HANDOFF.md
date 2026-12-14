@@ -344,3 +344,59 @@ ONLINE transition is inherently unsafe on this firmware.
    `tftp_server` + `rmt_storage` (no `modem_loader.ko`), wait, and check
    `DMS 0x2D` — if the kernel PIL path yields mode 0 directly, the whole
    custom-loader detour (and its mode-5 state) may be avoidable
+
+### 6.7 Round-2 experiment results (2026-12-14, continued)
+
+**Breakthrough — `NAS 0x25` is a MODE issue, solved twice:**
+Time-series (mode + 0x25 + crash# sampled together) shows:
+```
+t1-t4: crash=N  mode=00(ONLINE)  0x25=[00 00 00 00]  ← SUCCESS
+t5:    crash=N+1                ← modem dies ~4-6 s after ONLINE
+t6+:   mode=05  0x25=[01 00 10 00]  ← relocked after SSR
+```
+`NOT_PROVISIONED` clears at mode 0 **with only client binds + arm burst**
+(no UIM 0x38 needed for the query). Reproduced twice.
+
+**Corrections to §4.1:**
+- The crash is NOT in the 0x2E transition: mode 0 holds stably for 4–6 s.
+  It fires during the **auto-attach** that follows (matches `enl2_dl`).
+- "0x2E while primary=0xffff → safe" was a premature observation — the
+  delayed attach crash hits that path too (Path X, no UIM 0x38 at all).
+- 5→0 and 1→0 both crash; UIM 0x38 presence irrelevant; qcril's 19-byte
+  payload irrelevant. The attach itself is what breaks.
+
+**Excluded this round:**
+- `ipa_loader.ko` — **do not use.** `CONFIG_IPA3=y` (IPA built into the
+  kernel), so the module is redundant; both recovery deaths this round
+  followed its insmod. `modem_loader.ko` (PIL `subsystem_get_with_fwname
+  ("modem")`) is the correct and needed loader.
+- Stock-kernel modem boot without `modem_loader.ko`: no QRTR services in
+  24 s (RFS daemons start too late for the kernel's early modem boot) —
+  the custom loader reload after RFS is required.
+- `rmnet_*` modules: already loaded by Skyward's module loader.
+
+**PDC tooling — what works and what is blocked:**
+- `pdc_probe <node> <port> [type]` works: `0x20` register **first**, then
+  `0x22` GetSelected (reply comes as an **indication**). Current selection
+  still = `b4ab0f078ea2cbf2acc800fe21944ce04c225db6` (CT MBN, EFS-persisted).
+- GetSelected request bytes (straced): `01040000000000` + **`20040001000000`**
+  — the second TLV is type **0x20**, not 0x10 as §2.2 wrote.
+- `pdc_load` = register + `0x26` LoadConfig chunks only — it does **not**
+  send 0x23/0x27 (strace-verified, exit 0). Select/activate are separate.
+- **`0x23` SetSelected remains unsolved**: `01150014<id>` (the §2.2
+  payload) and 8 structural variants all return MALFORMED (0x01); a
+  no-idlen variant returned 0x13. Register-first does not help. Next:
+  strace `qcrilNrd` across a **boot** (it may emit the real 0x23 at SIM
+  init), or reverse `pdc_qmi_idl_service_object_v01` TLV layout from
+  `/vendor/lib64/libqmiservices.so`.
+- New tool: `pdc_set` (static aarch64, source `E:\MiMoProject\mix4-twrp\
+  pdc_set.c`): `pdc_set <node> <port> clear|select <hexid>|setx <tlvhex>`
+  — register + SetSelected + 6 s indication drain. Clear path ready once
+  the payload is known; restore path = `pdc_load` + working select.
+
+**Revised priority:**
+1. Recover the real `0x23` bytes (boot-time qcril strace, or IDL reverse)
+2. Then item 1 for real: clear selection → ONLINE → survival series
+   (restore with `pdc_load <port> <ct_mbn> <id>` + select afterwards)
+3. Item 2 (EFS `mcfg_autoselect_by_uim`) stays on the list — dump
+   `modem_fs1/fs2` from system (root) and inspect the IMGEFS1 image
