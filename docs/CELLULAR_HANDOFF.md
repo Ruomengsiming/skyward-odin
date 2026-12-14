@@ -808,3 +808,51 @@ same-socket binds; 0x32 then long 0x31).
    rmnet before enl2 (tight loop in `scan_dial`).
 4. Do not unbind `subsys-pil-tz`; do not WDA while ONLINE; avoid recovery reboot
    unless tools are pushed again.
+
+
+### 6.20 Round-5j — state=1 REGISTERED achieved; dial still 0x46 (2026-12-15)
+
+**Breakthrough: modem + IPA in recovery**
+
+1. **`start_modem.ko`** = copy of flat `adsp_loader_dlkm.ko` with:
+   - `.rela.text` ADR/ADD addends `0x2d7`("adsp") → `0x22f`("modem") at
+     r_offset 0x604/0x608/0x64c/0x650
+   - module name → `start_modem` (modinfo **and** `this_module` name)
+   - Load: `rmmod adsp_loader_dlkm`; `insmod start_modem.ko`;
+     `echo 1 > /sys/kernel/boot_adsp/boot`
+   - Result: **modem ONLINE**, DMS up (port varies 66–71).
+   - Custom non-CFI `modem_loader.ko` calling `subsystem_get_with_fwname`
+     **panics** (CONFIG_CFI_CLANG=y). Reuse CFI-valid adsp_loader code.
+
+2. **IPA must be ONLINE** or WDS dial crashes `enl2`. After modem up,
+   IPA often sits OFFLINING; firmware sysfs fallback shows
+   `/sys/class/firmware/ipa_fws.b0x`. Opening/listing that path (or waiting)
+   completed load → **`ipa_fws` ONLINE + `rmnet_ipa0` appears**.
+   With IPA up, dial no longer SSRs (enl2=0).
+
+3. **`NAS 0x24` state=1 REGISTERED** after start_modem + prep
+   (UIM 0x38, mode LTE, PLMN 46011, 0x45 bind) + mode1→0 + arm
+   (`0x02/0x70/0x03/0x75/0xcc/0x4d`). Official:
+   `recovery cellular --regstate` → **`sim=Ready REGISTERED CDMA_1X_EVDO`**.
+
+4. **Dial still `QMI_ERR_70 (0x46)`** even at state=1:
+   - Official `recovery cellular --apn ctnet` → same 0x46
+   - TLV 0x14 (skyward), 0x16/0x17 inline APN, profile id forms — all 0x46
+   - WDS 0xaf bind SUCCESS on same socket; 0xa2 still err 0x03
+   - Serving TLV01 = `01 02 01 02 01 08` (state=1); skyward names it
+     `REGISTERED CDMA_1X_EVDO` (byte1=0x02 may be true_service not RAT)
+
+**Open for 0x46 with state=1**
+- PS/data registration may still be down while CS is up (CDMA vs LTE).
+- Force LTE-only attach; confirm RAT byte is 0x0d; retry dial.
+- WDS data-call specific setup (0x2d settings, IP family IPv4-only).
+- Do **not** unbind subsys-pil-tz; do **not** WDA while ONLINE.
+
+**Recipe (recovery)**
+```
+insmod start_modem.ko; echo 1 > /sys/kernel/boot_adsp/boot  # modem+wait ONLINE
+# wait/list /sys/class/firmware until ipa ONLINE + rmnet_ipa0
+prep: UIM 0x38, NAS 0x33 LTE, 0x44 PLMN, 0x45 bind
+DMS mode1 then mode0; arm 0x02/70/03/75/cc/4d
+# state=1; dial still 0x46 — next lever
+```
