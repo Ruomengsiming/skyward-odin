@@ -727,3 +727,45 @@ single blocker for `recovery cellular` acceptance.
   **crash-looped the modem (enl2 count=8)** — do not spray SETs while ONLINE.
 - Profiles exist (ctnet); dial still 0x46 until state=1.
 - **Single blocker remains: get state=1 in recovery without crashing.**
+
+
+### 6.18 Round-5h — mode 1→0 is safe; arm + 0x27=01; still state=2 (2026-12-14)
+
+**What changed this round**
+
+1. **Same-socket bind was missing in scan_dial** — prep bound NAS/WDS on
+   qmi_replay socket; scan_dial opened a new one. Fixed: mode0 → 0x45 →
+   0xaf on one fd. (0x20 register still MALFORMED 0x01 — system uses
+   0x02/0x03 arm instead.)
+
+2. **System path is mode 1→0, not 5→0.** DMS 0x2e mode=1 (LOW_POWER)
+   first, then mode=0. Reproduced: mode5 → mode1 SUCCESS (reads 01) →
+   mode0 SUCCESS (reads 00), enl2_after_mode0=0. No SSR on 1→0.
+
+3. **Arm burst after mode0:** 0x02/0x70/0x03/0x75/0xcc/0x4d. Right after
+   mode0, 0x02/0x70 return EAGAIN — retry. By try 2, 0x4d TLV 0x27
+   flips 00→01 (subscription ready). Poll until 27 04 00 01.
+
+4. **When arm completes cleanly, 0x24 gains PLMN:** TLV 0x12/0x27 =
+   cc 01 0b 00 00 (46011), TLV01 becomes 02 02 02 02 01 08.
+   Flaky if arm only partly retried.
+
+5. **0x4d after good mode0+arm** carries ASCII 46011 in TLV 0x19/0x5f.
+
+6. **Still never state=1:** 45s poll + 0x32 SUCCESS + 0x31 (err 0x4a)
+   → still st=2, dial 0x46, enl2_total=0 (stable). 0x25 stays
+   NOT_PROVISIONED (0x10) / EAGAIN.
+
+7. **Mode is not sticky:** after idle seconds DMS 0x2d reads 5 again
+   even with enl2=0. Keep a NAS poll loop (system spams 0x43/0xac/0x4d).
+
+**Open hypothesis for state=2**
+
+- System activates both UIM apps via 0x39 (CSIM then USIM); we only ran
+  USIM 0x38. Dual-bind is the next lever.
+- System also sends NAS 0x33 TLV 1d0800ffffffef00000000 (not just
+  mode_pref 1102001000).
+- Continuous heartbeat 0x43/0xac may be required while searching.
+
+**Scripts:** run_mode10.sh, scan_dial.c (skip mode0 if already ONLINE;
+same-socket binds; 0x32 then long 0x31).
