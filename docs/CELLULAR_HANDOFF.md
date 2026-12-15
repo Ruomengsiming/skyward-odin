@@ -905,3 +905,40 @@ system-exact TLVs all 0x46. `0xa2` still err 0x03 (system gets SUCCESS).
 Levers: LTE-specific attach TLVs on `0x32`; confirm mode_pref applies after
 mode0; check if recovery RF/MBN blocks EPS attach; respond to NAS type-0x04
 if any are requests; UIM 0x39 dual-AID activate like system port77.
+
+
+**6.20c — IPA bring-up attempts; arm crashes without IPA (2026-12-15)**
+
+**IPA firmware location (correct):**
+- `/vendor/firmware/ipa_fws.{mdt,elf,b00-b04}` ← **use this**
+- NOT `/vendor/firmware_mnt/image/mlipay.*` (wrong image → pil rc=-22)
+- Set `echo -n /vendor/firmware > /sys/module/firmware_class/parameters/path`
+
+**start_ipa.ko** (copy of adsp_loader, name/driver/sysfs patched):
+- module `start_ipa`, driver `ipa-loader`, sysfs `/sys/kernel/boot_ipa`
+- rela addends → `ipa_fws` string (0x33c) for with_fwname + 3rd subsystem_get
+- Load: `insmod start_ipa`; `echo ipa-loader > .../driver_override`;
+  `echo soc:qcom,msm-adsp-loader > /sys/bus/platform/drivers_probe`
+- Creates `boot_ipa`; `echo 1 > boot_ipa/boot` reaches PIL:
+  `ipa_fws: loading ...` then **kernel panic / reboot to system** (even with
+  correct `/vendor/firmware` path). `adsp_load_fw: pil get failed` logged.
+
+**Crash matrix (recovery, no IPA):**
+| step | result |
+|------|--------|
+| start_modem + boot_adsp | ✅ modem ONLINE, stable |
+| prep (UIM/NAS/PLMN/0x45) | ✅ all SUCCESS |
+| DMS mode1→mode0 | ✅ SUCCESS, enl2=0 |
+| **arm 0x02/70/03/75/cc/4d** | ❌ **reboot to system** |
+| dial | n/a (need arm first) |
+
+⇒ **arm after mode0 requires IPA** (or crashes). dial also requires IPA.
+
+**Recipe order (updated):**
+1. start_modem → modem ONLINE
+2. **IPA first** (still unsolved — boot_ipa panics)
+3. then prep → mode1→0 → arm → state=1 → dial
+
+**Next:** why `pil_boot ipa_fws` panics (image format? CFI? device context);
+or find non-panic IPA start (ipacm needs libhardware_legacy at
+`/mnt/system/system/lib64`).
