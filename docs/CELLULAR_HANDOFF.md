@@ -942,3 +942,20 @@ if any are requests; UIM 0x39 dual-AID activate like system port77.
 **Next:** why `pil_boot ipa_fws` panics (image format? CFI? device context);
 or find non-panic IPA start (ipacm needs libhardware_legacy at
 `/mnt/system/system/lib64`).
+
+
+**6.20d — IPA firmware path correction; pil_boot still panics (2026-12-15)**
+
+- Real IPA image: **/vendor/firmware/ipa_fws.{mdt,elf,b00-b04}** (root-readable).
+  Set irmware_class path=/vendor/firmware before trigger.
+- mlipay.* in firmware_mnt is **wrong** image (pil rc=-22).
+- Dual start_modem (with_fwname→ipa_fws, subsystem_get→modem) + correct path
+  + boot_adsp: **still reboots to system** (panic during pil_boot).
+- start_ipa.ko + drivers_probe creates boot_ipa; write also panics.
+- **arm after mode0 without IPA also reboots to system.**
+
+**Stable recovery path (no IPA):** start_modem → prep → mode1→0 OK;
+arm/dial **require IPA first**. IPA start remains the blocker before PS/dial.
+
+**ipacm:** needs LD_LIBRARY_PATH=/mnt/system/system/lib64:...; blocks in
+ipa3_ioctl while ipa_fws OFFLINING (chicken-egg).
