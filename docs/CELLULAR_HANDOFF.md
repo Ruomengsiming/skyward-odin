@@ -959,3 +959,25 @@ arm/dial **require IPA first**. IPA start remains the blocker before PS/dial.
 
 **ipacm:** needs LD_LIBRARY_PATH=/mnt/system/system/lib64:...; blocks in
 ipa3_ioctl while ipa_fws OFFLINING (chicken-egg).
+
+
+**6.20e — Stable path without IPA: arm(mode5) + CDMA-only mode0 (2026-12-15)**
+
+| step | LTE mode0 | CDMA-only mode0 (0x33=1102004100) |
+|------|-----------|-------------------------------------|
+| boot start_modem (modem-only ko) | ✅ | ✅ |
+| prep UIM/NAS/PLMN/0x45 | ✅ | ✅ |
+| **arm in mode5 BEFORE mode0** | ✅ 0x27=01 | ✅ 0x27=01 |
+| mode0 | ❌ crash→system (no IPA) | ✅ **enl2=0** |
+| wait 40s + 0x31/0x32 | n/a | state stays **2** |
+| LTE pref while ONLINE | ❌ crash | ❌ crash |
+| dial | n/a | not tried at state=2 |
+
+**Rules:**
+- Use **modem-only** start_modem.ko (all rela addends→0x22f). Dual/ipa variants panic.
+- **Arm before mode0** (mode5), not after.
+- **CDMA-only** mode0 is the only stable ONLINE without IPA.
+- IPA still required for LTE attach / real data; IPA pil_boot via adsp_load_fw panics.
+
+**Next:** longer CDMA wait for state=1; or solve IPA without adsp_load_fw
+(ipacm + LD_LIBRARY_PATH; firmware at /vendor/firmware/ipa_fws.*).
