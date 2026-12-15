@@ -981,3 +981,33 @@ ipa3_ioctl while ipa_fws OFFLINING (chicken-egg).
 
 **Next:** longer CDMA wait for state=1; or solve IPA without adsp_load_fw
 (ipacm + LD_LIBRARY_PATH; firmware at /vendor/firmware/ipa_fws.*).
+
+
+**6.20f — Dial QMI SUCCESS without IPA; IPA start panics all paths (2026-12-15)**
+
+**Dial breakthrough (CDMA-only ONLINE, no IPA):**
+- After arm(mode5)+CDMA mode0, `WDS 0xaf` + system-form `0x20` returns
+  **n=303, result=SUCCESS** (reproducible), TLV01 17B with call params.
+- **No `rmnet_data*`** — IPA must be up to create the netdev.
+- Official `recovery cellular --apn ctnet` still **0x46** (it requires
+  state=1 first; we stay SEARCHING; may also use different socket/TLVs).
+
+**IPA start — every path panics (reboot to system):**
+| method | result |
+|--------|--------|
+| start_ipa + boot_ipa + /vendor/firmware | panic |
+| dual start_modem (with_fwname=ipa) + boot_adsp | panic |
+| start_ipa_init (init calls subsystem_get_with_fwname) | panic on insmod |
+| last-call-only IPA (0x64c→ipa) + boot_adsp | panic |
+| ipacm + LD_LIBRARY_PATH | ioctl blocks; IPA stays OFFLINING |
+
+**Stable recovery recipe (no IPA):**
+```
+insmod start_modem.ko; echo 1 > boot_adsp/boot   # modem-only ko, addends→0x22f
+prep (UIM/NAS/PLMN/0x45) → ARM in mode5 → CDMA mode0 (1102004100)
+# enl2=0, arm SUCCESS, 0x27=01; state stays 2; dial may return n=303 SUCCESS
+# but no rmnet without IPA
+```
+
+**Blocker:** `subsystem_get_with_fwname("ipa_fws")` from adsp_load_fw/init
+**panics** this recovery kernel. Need another IPA powerup path or modem ELF.
