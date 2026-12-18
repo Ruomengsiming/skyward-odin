@@ -1,8 +1,11 @@
-# Skyward × 小米机型适配 — 自动探测 + 完整功能版提示词
+# Skyward × 小米机型适配 — 自动探测 + 完整功能版提示词（advanced-features，含蜂窝）
 
 > 用途：交给任意具备代码读写能力的模型，按本文完成一款小米/红米机型的 **Skyward recovery 全功能适配**。  
 > 用户只需提供 **机型信息 + 插上 ADB**，其余靠探测脚本自动得出结论。  
-> 参考实现：MIX 4（odin），源码含 `devices/odin/` 与 `docs/FEATURES.md`（功能全集）。
+> **两版分工：** 本文 = **完整功能版（advanced-features）**，覆盖解密 / Root 双链路 / 双槽 / Wi-Fi / 触觉 / 充电 / **蜂窝（cellular）** 等全部功能；  
+> 基础 + MIX4 专属范围的简版见 **`ADAPT_PROMPT_FORK_ODIN.md`**（fork 适配版，并行编写）。两版共用同一套探测脚本与决策表，本文在其上扩展高级特性。
+> 参考实现：MIX 4（odin），源码树 `F:\DevCache\skyward_new\skyward`（fork `Ruomengsiming/skyward-odin`，origin `kirklin/skyward`，基线 **v0.6.1**），
+> 含 `devices/odin/` 与 `docs/FEATURES.md`（功能全集；**注：`docs/FEATURES.md` 内标注的基线 v0.5.2 已过时**，以 `Cargo.toml` `version = "0.6.1"` 为准）。
 
 ---
 
@@ -74,6 +77,13 @@ adb -s $S shell "grep -rl -E 'keymaster|gatekeeper' /vendor/etc/init/ /system/et
 
 # 系统槽与 super
 adb -s $S shell "ls /dev/block/by-name/ | grep -E 'super|system|boot|misc|metadata'" > probe\12-key-partitions.txt
+
+# ★ 蜂窝（cellular）：modem 数据面判定（见第五节 G）
+adb -s $S shell "getprop ro.boot.modem; getprop persist.vendor.radio.modem_type; getprop ro.telephony.default_network" > probe\13-cellular-getprop.txt
+adb -s $S shell "ls /dev/block/by-name/ | grep -iE 'modem|mcfg|persist'" > probe\14-cellular-partitions.txt
+adb -s $S shell "ls /vendor/firmware_mnt/image/ 2>/dev/null | grep -iE 'modem|mcfg'" > probe\15-cellular-firmware.txt
+adb -s $S shell "cat /sys/bus/msm_subsys/devices/subsys8/state 2>/dev/null; echo 1 > /sys/kernel/boot_adsp/boot 2>/dev/null" > probe\16-cellular-modem.txt
+adb -s $S shell "lsmod | grep -E 'rmnet|ipa'" > probe\17-cellular-lsmod.txt
 ```
 
 ### 2.2 探测结果 → 自动决策表
@@ -90,6 +100,7 @@ adb -s $S shell "ls /dev/block/by-name/ | grep -E 'super|system|boot|misc|metada
 | `08` firmware 文件列表 | WLAN | 全部拷入 toml `[wlan] firmware`，**`amss.bin` 必需** |
 | `09` 有 AW8697 等 | haptics | 配 `gain`/`vmax`/`f0`；无则用默认包络 |
 | `10` 有 `input_current_limit` | charging | 配充电修复写入点（约 500000µA） |
+| `16` 见 `subsys8` 且 `17` 有 `rmnet_ctl` | modem sysfs + lsmod | **照抄 odin rmnet 配置 + `auto_dial`**（见第五节 G）；`16` 为 `OFFLINE` → 先 `echo 1 > /sys/kernel/boot_adsp/boot` 触发 |
 
 **产出物：** `probe/*.txt` + 按上表填好的 `devices/<codename>.toml` + 一份决策记录（解密路径 / Root 方案 / 刷写目标）。
 
@@ -252,6 +263,18 @@ uname -r
 | F3 | 分栏侧栏 | 宽屏；Root 页归 Advanced |
 | F4 | 适配包结构 | `devices/<codename>/`：toml + root 工具 + pack 脚本 + README |
 
+### G. 蜂窝网络（cellular）
+
+| # | 功能 | 关键实现点 |
+|---|------|------------|
+| G1 | **rmnet 模块与 IPA 端点** | `[modules].load = ["rmnet_ctl","rmnet_core","rmnet_shs","rmnet_offload"]`（**无 `ipanetm`**）；`[modem] reprobe = ["4080000.qcom,mss","soc:qcom,ipa_fws"]`；firmware `/vendor/firmware_mnt/image`（确认 `modem.mdt`） |
+| G2 | **auto_dial + device.toml** | `[modem] auto_dial = "ctnet"`；设备配置落在 ramdisk `skyward/device.toml`（打包 `--config` 写入，**非 `/system/etc`**）；禁用 auto_dial 用打包 `--config` 工作副本覆盖，**不改仓库** |
+| G3 | **AERA provider（可选替代）** | 静态 aarch64 ELF（无动态段）；CLI：无参=守护进程（socket 服务器）、`--probe`、`connect <apn> <sub>`、`disconnect`、`--nr-report`；启动**不需要 init rc**，一个 launcher shell 脚本即可；源码在 `mobile_data_odin\aera-cellular-provider` |
+| G4 | **拨号状态机** | IPA `endpoint[1]=1, pipes[1]=2, pipes[2]=20` → DPM `{4,1,2,20}`；QMI 端口**每次开机漂移** → 全扫 `qrtr_lookup 0 12`；QMI 回复带 1 字节 pad |
+| G5 | **已知硬墙（诚实声明）** | 调制解调器开机即 ONLINE（subsys8，`/sys/bus/msm_subsys/devices/subsys8/state` 只读 OFFLINE/ONLINE）、读到 SIM、但停在 `SEARCHING CDMA_1X_EVDO`，**PS 永不附着（无 IP）**。已穷尽 UIM 0x38/0x39、NAS 0x44/0x33、PDC 0x23/0x27→0x11、QMI_CTL、MCFG 0xffe4、`mcfg_autoselect_by_uim`、DMS 0x10→0x39、WDS 0x80/0x8a→0x47。**真正杠杆（超出 recovery 范围）是 QMI PDC 0x50 + mcfg 运营商 MBN 加载**。AERA 端口/打包修的是**拨号状态机（endpoint=1、pipes=2/20、IPA 顺序）**，**不加载运营商 MBN/PDC，不能保证打破硬墙** |
+
+> **诚实边界**：G1/G2 只保证「照抄 odin 后 rmnet 数据面能起」；G3/G4 修的是拨号状态机，**均不加载运营商 MBN/PDC**。若真机仍停在 `SEARCHING CDMA_1X_EVDO`（odin 实测：内核 `5.4.259-g8cc268997371`，QGKI 5.4 非 GKI），按 G5 如实记录，**不算蜂窝失败**——打破硬墙需 QMI PDC 0x50 + mcfg MBN，超出 recovery 适配范围。
+
 ---
 
 ## 六、关键步骤（执行顺序）
@@ -282,11 +305,12 @@ fastboot reboot recovery
 3. **CE 解密**（输锁屏 PIN）  
 4. Root 链路（KSU 或 Magisk，按第四节）→ 系统 root + 切槽回 recovery  
 5. Wi-Fi 连接 + 保存密码  
-6. 充电（`current_now` 为负）  
-7. 触觉（有感、可调）  
-8. 卸载 → 两槽 Skyward → 再装回日常链路  
-9. 系统 OTA + keep_recovery（可选但建议）  
-10. Skyward 自更新检查（可选）
+6. **蜂窝（cellular）**：配置 rmnet + `auto_dial` → `connect` → 看 subsys8 `state` 与附着结果（停在 `SEARCHING` 则如实记录，见 G5）  
+7. 充电（`current_now` 为负）  
+8. 触觉（有感、可调）  
+9. 卸载 → 两槽 Skyward → 再装回日常链路  
+10. 系统 OTA + keep_recovery（可选但建议）  
+11. Skyward 自更新检查（可选）
 
 ### 阶段 5 — 收尾
 - 上游 `git fetch && merge`；冲突见 `docs/CHANGES.md`  
@@ -312,6 +336,7 @@ fastboot reboot recovery
 | UI 持有 Wi-Fi 时禁止 `recovery wlan` | 双 Worker 拆连接 |
 | upgrade/keep 绝不写「系统正在用的 boot」 | 否则盖掉 root/新系统 |
 | HIDL 机型：RPMB `[[owners]]`、`RECOVERY_PATCH` 属性必须配 | odin 根因（-33 / HAL 卡死） |
+| **蜂窝适配 = 照抄 odin rmnet 配置；AERA provider 是可选替代，不加载运营商 MBN/PDC，无法承诺打破硬墙** | 蜂窝在 recovery 内有结构性硬墙（PS 不附着）；诚实声明，不虚构承诺 |
 
 ---
 
@@ -319,7 +344,7 @@ fastboot reboot recovery
 
 | 路径 | 用途 |
 |------|------|
-| `devices/odin/odin.toml` | 设备描述范本（含 HIDL/owners/wlan 全套） |
+| `devices/odin/odin.toml` | 设备描述范本（含 HIDL/owners/wlan 全套 + **rmnet/reprobe/auto_dial 段**） |
 | `devices/odin/libs/` | 系统 so 快照（解密 + Wi-Fi 依赖，AOSP 许可，随仓库自带） |
 | `devices/odin/pack/{build,odin_pack}.py` | 打包 |
 | `devices/odin/magisk{,-alpha}/` | Magisk 工具 + `magisk.db.template` |
@@ -329,7 +354,8 @@ fastboot reboot recovery
 | `crates/skyward/src/magisk.rs` | Magisk 双链路装/卸 |
 | `crates/skyward-install/src/{image,upgrade,keep}.rs` | recovery_home / 升级 / OTA 保留 |
 | `crates/skyward/src/{haptics,waveform,wlan}.rs` | 触觉 / Wi-Fi+DNS |
-| `docs/FEATURES.md` | **功能全集（母本）** |
+| `mobile_data_odin/` | **AERA 蜂窝 provider（可选替代方案）端口**；静态 ELF + launcher 脚本 |
+| `docs/FEATURES.md` | **功能全集（母本，含蜂窝条目）** |
 | `docs/CHANGES.md` | 相对上游改动清单 |
 | `docs/ADAPTATION.md` | 适配步骤摘要 |
 
@@ -343,6 +369,7 @@ fastboot reboot recovery
 - [ ] CE：输 PIN 后能读用户文件  
 - [ ] 触控滑动、点击正常  
 - [ ] Wi-Fi 扫描并连接；密码持久化  
+- [ ] （可选/预期受限）recovery 内蜂窝能起 rmnet 数据面；已知硬墙为 **PS 不附着**，若只到 `SEARCHING CDMA_1X_EVDO` 则如实记录，**不算失败**（见 G5）  
 - [ ] 插线充电：`current_now` 为负  
 - [ ] 震动有感，强度滑条 0.2–1.0 连续  
 - [ ] **Root：GKI 机已装 KSU（管理器非 Unsupported）或非 GKI 机已装 Magisk；系统能 root**  
