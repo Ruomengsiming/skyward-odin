@@ -170,6 +170,15 @@ const RT_TABLE_MAIN: u8 = 254;
 const RTPROT_BOOT: u8 = 3;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 const RTN_UNICAST: u8 = 1;
+const RTM_NEWLINK: u16 = 16;
+const IFLA_LINK: u16 = 4;
+const IFLA_IFNAME: u16 = 3;
+const IFLA_LINKINFO: u16 = 2;
+const IFLA_INFO_KIND: u16 = 1;
+const IFLA_INFO_DATA: u16 = 2;
+const IFLA_RMNET_MASTER: u16 = 1;
+const IFLA_RMNET_MUX_ID: u16 = 2;
+const NLA_F_NESTED: u16 = 0x800;
 
 /// The kernel's number for `interface`, which rtnetlink asks for by.
 fn ifindex(interface: &str) -> Result<u32> {
@@ -268,4 +277,52 @@ pub fn add_ipv6_route(interface: &str, gateway: Ipv6Addr, metric: u32) -> Result
     body.extend_from_slice(&metric.to_ne_bytes());
     rtnetlink(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &body)
         .with_context(|| format!("route through {gateway} on {interface}"))
+}
+
+/// Create an `rmnet` link named `name` under the netdev `parent`.
+///
+/// The modem's data path is carried by an rmnet child of the IPA link; AERA's
+/// dial makes it itself rather than waiting for the RIL to. The kernel must
+/// have the rmnet link type loaded (see the rmnet_ctl/rmnet_core modules) for
+/// the kernel to take the message.
+pub fn create_rmnet_link(name: &str, parent: &str) -> Result<()> {
+    let parent_index = ifindex(parent)?;
+    let mut body = Vec::new();
+    // struct ifinfomsg: family(1) pad(1) type(2) index(4) flags(4) change(4).
+    body.extend_from_slice(&[0u8; 16]);
+    body[0] = libc::AF_UNSPEC as u8;
+    // IFLA_LINK: the parent's ifindex, the link we hang under.
+    body.extend_from_slice(&8u16.to_ne_bytes());
+    body.extend_from_slice(&IFLA_LINK.to_ne_bytes());
+    body.extend_from_slice(&parent_index.to_ne_bytes());
+    // IFLA_IFNAME: the new link's name, NUL-terminated.
+    let mut a = name.as_bytes().to_vec();
+    a.push(0);
+    body.extend_from_slice(&((4 + a.len()) as u16).to_ne_bytes());
+    body.extend_from_slice(&IFLA_IFNAME.to_ne_bytes());
+    body.extend_from_slice(&a);
+    // IFLA_LINKINFO (nested): the link type is "rmnet", and the rmnet driver
+    // reads its own master and mux ids from the data it holds.
+    let mut info = Vec::new();
+    let mut kind = b"rmnet".to_vec();
+    kind.push(0);
+    info.extend_from_slice(&((4 + kind.len()) as u16).to_ne_bytes());
+    info.extend_from_slice(&IFLA_INFO_KIND.to_ne_bytes());
+    info.extend_from_slice(&kind);
+    let mut data = Vec::new();
+    data.extend_from_slice(&6u16.to_ne_bytes());
+    data.extend_from_slice(&IFLA_RMNET_MASTER.to_ne_bytes());
+    data.extend_from_slice(&1u16.to_ne_bytes());
+    data.extend_from_slice(&12u16.to_ne_bytes());
+    data.extend_from_slice(&IFLA_RMNET_MUX_ID.to_ne_bytes());
+    data.extend_from_slice(&0xbc00_0071u32.to_ne_bytes());
+    data.extend_from_slice(&0xffff_ffffu32.to_ne_bytes());
+    info.extend_from_slice(&((4 + data.len()) as u16).to_ne_bytes());
+    info.extend_from_slice(&(IFLA_INFO_DATA | NLA_F_NESTED).to_ne_bytes());
+    info.extend_from_slice(&data);
+    body.extend_from_slice(&((4 + info.len()) as u16).to_ne_bytes());
+    body.extend_from_slice(&(IFLA_LINKINFO | NLA_F_NESTED).to_ne_bytes());
+    body.extend_from_slice(&info);
+    rtnetlink(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &body)
+        .with_context(|| format!("create the rmnet link {name} under {parent}"))
 }

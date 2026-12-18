@@ -165,6 +165,12 @@ pub struct Modem {
     /// The subsystem platform devices to re-probe after the firmware is
     /// mounted, by their names under `/sys/bus/platform/drivers/`.
     pub reprobe: Vec<String>,
+    /// When set, the recovery dials the data call with this APN once the
+    /// modem and IPA subsystems are up at boot — the system RIL's job done
+    /// by the recovery, so the call can be brought up from here. The result
+    /// is written to the kernel log; a failure does not stop the recovery.
+    #[serde(default)]
+    pub auto_dial: Option<String>,
 }
 
 /// A value written to a file, such as a switch in sysfs.

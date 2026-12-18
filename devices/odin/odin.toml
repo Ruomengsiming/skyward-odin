@@ -178,6 +178,10 @@ ready_hardware_service = "android.hardware.gatekeeper@1.0::IGatekeeper/default"
 # them once it is mounted, so PIL asks again and ueventd answers.
 [modem]
 reprobe = ["4080000.qcom,mss", "soc:qcom,ipa_fws"]
+# Bring the cellular data call up at boot, once the modem and IPA are
+# online, as the system's RIL would. The result is logged; the recovery
+# carries on either way. Leave unset for no dial.
+auto_dial = "ctnet"
 
 [wlan]
 pre_modules = ["cnss2"]

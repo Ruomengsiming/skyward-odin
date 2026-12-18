@@ -867,14 +867,6 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     for path in load_modules(cfg, &cfg.modules.load)? {
         skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
     }
-    // TODO(modem): re-probing the modem through unbind/bind fails with an
-    // IRQ conflict (the driver's remove does not free the proxy unvote
-    // IRQ), so it is off until another way to start it is found.
-    if let Some(modem) = &cfg.modem {
-        for device in &modem.reprobe {
-            skyward_sys::kmsg(&format!("modem subsystem {device} is left as the kernel left it"))?;
-        }
-    }
     setup_binder()?;
     if !cfg.owners.is_empty() {
         let handed = hand_over(&cfg.owners)?;
@@ -943,6 +935,115 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     // before the phone's own programs (the keymaster among them) start.
     if let Err(e) = skyward_block::fstab::mount_system_slotselect() {
         skyward_sys::kmsg(&format!("the system slot's firmware mounts did not all come up: {e:#}"))?;
+    }
+    // The modem and IPA firmware subsystems: the bootloader loads them when
+    // the system boots but not when the recovery does, so the recovery asks
+    // again once the firmware is mounted. Their PIL requests do not honor
+    // firmware_class.path (the 5.4 fw_path is one-shot, and subsys-pil-tz
+    // requests through a per-device path), so the firmware is placed where
+    // the standard loader searches — /etc/firmware, where the WLAN firmware
+    // lives — before the IPA is asked for. This runs after the mounts above:
+    // init leaves the modem partition bound on /vendor/firmware, hiding the
+    // vendor's own firmware directory, and taking it down is what shows
+    // the ipa_fws files the vendor keeps there.
+    if let Some(modem) = &cfg.modem {
+        for device in &modem.reprobe {
+            if device == "soc:qcom,ipa_fws" {
+                // A copy fails for a folder not there: /etc/firmware is made
+                // by whoever first places a file for the loader, and on a
+                // recovery nothing does that until the WLAN is asked for.
+                std::fs::create_dir_all("/etc/firmware")
+                    .with_context(|| "make /etc/firmware")?;
+                for name in [
+                    "ipa_fws.mdt", "ipa_fws.elf",
+                    "ipa_fws.b00", "ipa_fws.b01", "ipa_fws.b02", "ipa_fws.b03", "ipa_fws.b04",
+                ] {
+                    let from = format!("/vendor/firmware/{name}");
+                    let to = format!("/etc/firmware/{name}");
+                    let placed = std::fs::read(&from)
+                        .map_err(|e| anyhow!("read {from}: {e}"))
+                        .and_then(|held| std::fs::write(&to, held).map_err(|e| anyhow!("write {to}: {e}")));
+                    match placed {
+                        Ok(()) => skyward_sys::kmsg(&format!("placed {name} for the IPA firmware"))?,
+                        Err(e) => skyward_sys::kmsg(&format!("did not place {name}: {e:#}"))?,
+                    }
+                }
+                // Writing 1 to /dev/ipa makes the IPA driver call
+                // subsystem_get("ipa_fws"), which loads the firmware and
+                // brings up rmnet_ipa0. (Unbind/bind of soc:qcom,ipa_fws does
+                // not request the firmware; only the /dev/ipa trigger does.)
+                match std::fs::write("/dev/ipa", "1") {
+                    Ok(()) => skyward_sys::kmsg("IPA firmware subsystem powered up")?,
+                    Err(e) => skyward_sys::kmsg(&format!("IPA firmware subsystem did not power up: {e:#}"))?,
+                }
+            } else if device == "4080000.qcom,mss" {
+                // The modem's QMI framework reads its EFS and NV through the
+                // phone's own rmt_storage (with tftp_server serving firmware
+                // it may ask for again) and loads the carrier NV from persist.
+                // The recovery starts neither, so the modem comes ONLINE (PIL
+                // boots, QMI Readiness arrives) but its QMI services never
+                // register. Bring the userspace helpers up before the boot.
+                start_modem_helpers();
+                // The modem's PIL firmware lives on the modem partition, which
+                // mount_system_slotselect remounts at /vendor/firmware_mnt
+                // (under image/). The loader searches /etc/firmware (the same
+                // sysfs-fallback path the WLAN and ipa_fws use), so the modem
+                // files are placed there before the subsystem is asked for.
+                std::fs::create_dir_all("/etc/firmware")
+                    .with_context(|| "make /etc/firmware")?;
+                let mut placed = 0usize;
+                if let Ok(entries) = std::fs::read_dir("/vendor/firmware_mnt/image") {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        if !name.starts_with("modem") {
+                            continue;
+                        }
+                        let from = entry.path();
+                        let to = std::path::Path::new("/etc/firmware").join(name.as_ref());
+                        match std::fs::read(&from)
+                            .map_err(|e| anyhow!("read {from:?}: {e}"))
+                            .and_then(|held| std::fs::write(&to, held).map_err(|e| anyhow!("write {to:?}: {e}")))
+                        {
+                            Ok(()) => placed += 1,
+                            Err(e) => skyward_sys::kmsg(&format!("did not place {name}: {e:#}"))?,
+                        }
+                    }
+                }
+                if placed > 0 {
+                    skyward_sys::kmsg(&format!("placed {placed} modem firmware files for the PIL loader"))?;
+                }
+                // Opening /dev/subsys_modem calls subsystem_get on the modem and
+                // holds a subsystem reference. Without a held reference the
+                // modem's PIL boot completes and is then torn down a moment
+                // later (refcnt reaches zero -> subsystem_restart_dev). The fd
+                // is leaked on purpose so the modem stays ONLINE for the life
+                // of the recovery.
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/subsys_modem")
+                {
+                    Ok(handle) => {
+                        skyward_sys::kmsg("holding the modem subsystem open")?;
+                        std::mem::forget(handle);
+                    }
+                    Err(e) => skyward_sys::kmsg(&format!("could not hold the modem subsystem open: {e:#}"))?,
+                }
+            } else {
+                skyward_sys::kmsg(&format!("modem subsystem {device} is left as the kernel left it"))?;
+            }
+        }
+        // With the modem and IPA up, dial the data call the recovery is set
+        // to bring up, as the system's RIL would. The modem's QMI services
+        // take a moment to register after the PIL boot, so the dial waits for
+        // them; a refusal is logged and the recovery carries on.
+        if let Some(apn) = &modem.auto_dial {
+            match cellular::connect(apn, None) {
+                Ok(ifname) => skyward_sys::kmsg(&format!("cellular: dialed the {apn} call, interface {ifname}"))?,
+                Err(e) => skyward_sys::kmsg(&format!("cellular: the {apn} dial was refused: {e:#}"))?,
+            }
+        }
     }
     services::start(&services, libraries.as_deref())?;
     let steps = found.context("make out from the phone's partitions how its keys are used")?;
@@ -1154,6 +1255,93 @@ fn raise_usb_input_current(want: u64) -> Result<u64> {
         );
     }
     Ok(was)
+}
+
+/// Bring up the userspace the modem's QMI framework reaches for: rmt_storage
+/// carries the modem's EFS (its own NV) over the AP's channel, tftp_server
+/// serves firmware the modem may ask for again, and persist holds the
+/// carrier NV the modem loads at boot, bound where its firmware path looks
+/// for it. Without them the modem comes ONLINE (PIL boots, QMI Readiness is
+/// received) but its QMI services never register with the QRTR nameserver.
+/// Failures are logged; none may stop the recovery's boot.
+fn start_modem_helpers() {
+    for (program, libraries) in [
+        ("/vendor/bin/rmt_storage", "/vendor/lib64:/system/lib64"),
+        ("/vendor/bin/tftp_server", "/vendor/lib64:/system/lib64"),
+    ] {
+        match std::process::Command::new(program)
+            .env("LD_LIBRARY_PATH", libraries)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(child) => {
+                let pid = child.id();
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                // A daemon may fork and let its parent exit; name it by the
+                // process name, not the pid it was started with.
+                let name = program.rsplit('/').next().unwrap_or(program);
+                let alive = std::fs::read_dir("/proc")
+                    .map(|entries| {
+                        entries.filter_map(std::result::Result::ok).any(|e| {
+                            std::fs::read_to_string(e.path().join("comm"))
+                                .is_ok_and(|c| c.trim() == name)
+                        })
+                    })
+                    .unwrap_or(false);
+                let _ = skyward_sys::kmsg(&format!(
+                    "{program} pid={pid} {}",
+                    if alive { "is running" } else { "exited" }
+                ));
+                // The daemon is not waited for; keep it running past the
+                // recovery's own end by dropping the handle unread.
+                std::mem::forget(child);
+            }
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!("could not start {program}: {e:#}"));
+            }
+        }
+    }
+    // Persist, mounted where the recovery keeps it and bound where the modem
+    // looks for it; already a mount point, or left where it is.
+    let at = Path::new("/skyward/persist");
+    if skyward_block::mount::is_mount_point(at).unwrap_or(false) {
+        let _ = skyward_sys::kmsg("persist already mounted");
+    } else {
+        let made = std::fs::create_dir_all(at);
+        let mounted = match made {
+            Ok(()) => skyward_block::mount::mount(
+                &Path::new("/dev/block/by-name/persist"),
+                at,
+                "ext4",
+                &[],
+            ),
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!("could not make {}: {e:#}", at.display()));
+                return;
+            }
+        };
+        if let Err(e) = mounted {
+            let _ = skyward_sys::kmsg(&format!("could not mount persist: {e:#}"));
+        }
+    }
+    let into = Path::new("/mnt/vendor/persist");
+    if std::fs::create_dir_all(into).is_ok() {
+        let src = std::ffi::CString::new(at.to_string_lossy().as_bytes());
+        let dst = std::ffi::CString::new(into.to_string_lossy().as_bytes());
+        if let (Ok(src), Ok(dst)) = (src, dst) {
+            let bound = unsafe {
+                libc::mount(src.as_ptr(), dst.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null())
+            };
+            if bound != 0 {
+                let _ = skyward_sys::kmsg(&format!(
+                    "could not bind persist: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+    }
 }
 
 fn mount_firmware(partition: &str) -> Result<()> {
