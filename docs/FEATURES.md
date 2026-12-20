@@ -91,7 +91,7 @@
 | 功能 | 说明 |
 |------|------|
 | Wi-Fi | 扫描/连接/保存密码（persist 分区）；隐藏网 auto-join；CLI `recovery wlan` |
-| 蜂窝数据 | `recovery cellular --apn ctnet [--pin X]`：QRTR/QMI 找 modem → 查 SIM/PIN → 把 modem 拉起到 `ONLINE`（DMS/NAS/UIM/WDS/PDC 均响应、SIM `Ready`）→ 通过 **PDC（服务 id `0x24`，非旧笔记中的 `0x41`）** 加载+选中+激活 CT `hVoLTE_OPNMKT_CT` MBN（选择跨 modem 重启保持）→ `UIM 0x38` 绑定订阅（`primary=0x0001`、USIM `state=7`，EFS 持久）→ `WDS 0xAF`/`NAS 0x45` 绑定（**必须与查询同 socket**，否则按客户端生效的绑定不生效）。**但 recovery 内仍无法注册**：`NAS` 回 `NOT_PROVISIONED (0x10)`、始终拿不到 SIM 的 IMSI，`srv_status=0` 不发起附着。最后的拦路虎是固件崩溃 `enl2_dl:0x15c`——只要在 UIM 供给会话有效时把 modem 切到 `ONLINE` 就必崩，两种状态在本固件上互斥。证据、编码、崩溃矩阵与候选解法见 [`docs/CELLULAR_HANDOFF.md`](CELLULAR_HANDOFF.md)。`recovery cellular --regstate` 只打印注册探测结果。与 Wi-Fi 分开 DNS（`/run/cellular-dns`）与路由 metric（601），互不抢占 |
+| 蜂窝数据 | **端到端已打通（2026-12-20 真机验收）**：`aera-cellular-provider` 守护进程（`mobile_data_odin/`）拥有 modem/QMI/数据呼叫/`rmnet_aera`；首次 connect 时 `finit_module /system/bin/modem_loader.ko` 把 MSS 拉到 `ONLINE`，再走 WDS IPv4 会话 → 创建 `rmnet_aera`（父 `rmnet_ipa0`、mux 1）→ 配地址/网关/DNS。验收 A2/A4/A5/A7 全过：`status.json` `connected:true`、`rmnet_aera` 有 IP、关 wlan0 后 `toybox ping -c 5 223.5.5.5` **5/5 0% loss**、rx_bytes 实增、双默认路由（wlan0 metric 0 / rmnet_aera metric 30000）。socket `/dev/socket/aera-cellular`，状态 `/tmp/aera-cellular/status.json`。CLI `recovery cellular` 在 provider 在时拒绝拨号（正确行为）。Skyward 自带 QMI 路径的注册/固件崩溃问题见 [`docs/CELLULAR_HANDOFF.md`](CELLULAR_HANDOFF.md)——**交付路径是 provider，不是该 CLI**。详见 [`docs/CELLULAR.md`](CELLULAR.md) |
 | 检查更新 | Magisk channel / 系统 update server；DNS 从 lease 落盘，CLI 与 UI 共享 |
 | USB | adb、MTP 文件传输 |
 | 触觉 | 见第三节 |
@@ -158,12 +158,14 @@
 
 - 模块列表、启用/停用、标记删除（下次系统启动生效）  
 - 「检查更新」查 Magisk stable channel；**未连网自动跳 Wi-Fi 页**（与系统更新一致）  
-- App 首启可能提示「修复运行环境」×1–2：recovery 打补丁后 Magic Mount/Zygisk 收尾，属正常  
+- **运行环境自愈（已修）**：真正原因不是「Magic Mount/Zygisk 收尾」，而是打补丁用的 ramdisk 只带 `magisk`+`init-ld`，缺 `magisk32`/`magiskpolicy`/`busybox`/`bootctl`，magiskd 首启无法自己补齐 `/data/adb/magisk`，App 才提示「修复运行环境」。现镜像 ramdisk 带全 10 个文件于 `system/bin/magisk-runtime/`，`magisk --ensure` 在开机与解密后自动同步到 `/data/adb/magisk`（已存在且字节数相同则跳过），**开机自动补齐，无需手动修复**。  
+- 若 `/data` 未解密（加密且未进解密页），recovery 写不进 `/data/adb`，此时仍需进 App 手动修复一次。  
+- 运行环境来源：`devices/odin/magisk-runtime/` 的 10 个文件取自真机修好的 `/data/adb/magisk`，`MAGISK_VER='0972f67d-alpha'`（code 31100），与镜像内 alpha 工具同版本；Magisk 为 GPL-3.0，随镜像一并分发。  
 
 ### 5.4 shell 预授权
 
 安装时种子 `magisk.db`，ADB shell 与 MMRL **无需弹窗** 即可 `magisk su -c id`。  
-裸 `su` 可能不在 PATH，待 App 修复环境后 Magic Mount 挂上；此前用 `magisk su`。
+裸 `su` 可能不在 PATH，用 `magisk su` 即可（Magic Mount 由开机自动补齐的运行环境挂上）。
 
 ---
 
@@ -218,7 +220,6 @@
 | KernelSU | 本机 5.4 QGKI 不支持官方 KSU |
 | 纯源码适配包 | 需有机型 stock boot（odin 的 libs 已随仓库自带，新机型需自采），不能「零 dump」一键出包 |
 | 在线更新真机 OTA 全流程 | 代码已按 boot 路径改完，建议再完整回归一轮 |
-| 蜂窝拨号未端到端跑通 | modem 子系统由 XBL 加载，recovery 里没有触发其启动的机制（无 `modem-loader`，`unbind/bind` 重探测会撞 IRQ），停在 `OFFLINING`，UIM/WDS 不应答。QRTR 传输与节点发现已验证 |
 
 ---
 

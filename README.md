@@ -163,24 +163,23 @@ tested end to end on the phone:
 - **MIX 4 hardware bring-up**: WLAN firmware (`amss.bin` and the rest — without
   them loading Wi-Fi panics the kernel), AW8697 haptics, the USB
   input-current charging fix, `fstab.default` and the gatekeeper service.
-- **Cellular data dial — modem, SIM and carrier config all up; registration
-  still blocked.**
-  `recovery cellular --apn ctnet [--pin X]` brings the modem up over QRTR/QMI:
-  transport verified, SIM read (`Ready`), DMS/NAS/UIM/WDS/PDC all answer
-  (modem `ONLINE`), the CT `hVoLTE_OPNMKT_CT` MBN is loaded, selected **and**
-  activated through PDC — which lives on service `0x24`, not the `0x41` earlier
-  notes assumed — and the UIM provisioning session is bound
-  (`primary = 0x0001`, USIM `state = 7`), all of it surviving modem restarts.
-  Registration still does not complete: `NAS` reports `NOT_PROVISIONED (0x10)`
-  and never receives the SIM's IMSI, so `srv_status` stays `0` and no attach is
-  attempted. The last known obstacle is a deterministic modem crash
-  (`enl2_dl:0x15c`) that fires whenever the modem is taken to `ONLINE` while a
-  UIM provisioning session is active — the two states cannot coexist on this
-  firmware. Full evidence, encodings, the crash matrix and the remaining
-  candidate fixes are in [`docs/CELLULAR_HANDOFF.md`](docs/CELLULAR_HANDOFF.md).
-  `recovery cellular --regstate` prints the registration probe and stops. The
-  dial keeps its own DNS file and route metric, so it never takes either from
-  the WLAN.
+- **Cellular data — end-to-end verified on device (2026-12-20).**
+  The `aera-cellular-provider` daemon (`mobile_data_odin/`) owns the modem,
+  QMI, the data call and `rmnet_aera`. On first connect it loads
+  `system/bin/modem_loader.ko` to bring the MSS subsystem to `ONLINE`, then
+  runs a WDS IPv4 session, creates `rmnet_ipa0` → `rmnet_aera` (mux 1) and
+  configures address/gateway/DNS. Acceptance A2/A4/A5/A7 all pass:
+  `status.json` reports `connected:true` on 4G with APN `ctnet`;
+  with WLAN down, `toybox ping -c 5 223.5.5.5` returns **5/5, 0% loss**
+  and `rmnet_aera` `rx_bytes` grows; both default routes coexist
+  (wlan0 metric 0, `rmnet_aera` metric 30000) so Wi-Fi stays preferred.
+  Control socket: `/dev/socket/aera-cellular`; status:
+  `/tmp/aera-cellular/status.json`. The `recovery cellular` CLI correctly
+  refuses to dial while the provider is running. The older Skyward-native
+  QMI path's registration/firmware-crash notes remain in
+  [`docs/CELLULAR_HANDOFF.md`](docs/CELLULAR_HANDOFF.md) — **the delivery
+  path is the provider, not that CLI**. Full protocol and acceptance
+  details: [`docs/CELLULAR.md`](docs/CELLULAR.md).
 - **Adaptation guide**: [`docs/ADAPT_PROMPT.md`](docs/ADAPT_PROMPT.md) — a
   probe-first checklist that turns a device model plus an ADB connection into a
   `devices/<codename>.toml`: KernelSU on GKI 5.10+ phones (Magisk as the
