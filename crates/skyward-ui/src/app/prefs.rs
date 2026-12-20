@@ -650,7 +650,6 @@ mod tests {
         app.data_waiting(None);
         assert_eq!(tap(&mut app, &f, &i, Action::ExportLogs), vec![Effect::ExportLogs { logs: vec![Log::Kernel], storage: true }]);
         tap(&mut app, &f, &i, Action::LogPart(1));
-        tap(&mut app, &f, &i, Action::LogPart(2));
         assert!(tap(&mut app, &f, &i, Action::ExportLogs).is_empty(), "nothing ticked, nothing saved");
     }
 

@@ -3514,7 +3514,9 @@ mod tests {
         assert!(joined.data == called.data, "the call's figure stands beside the WLAN's");
         // With none joined the figure is the call's, while it is up.
         let (call, quiet) = (draw(false, true), draw(false, false));
-        let first = |c: &Canvas| (0..1200u32).find(|&x| inked(c, x));
+        // From the clock on the bar's left: the marks and the figure the
+        // network carries its bytes at stand at the other end.
+        let first = |c: &Canvas| (600..1200u32).find(|&x| inked(c, x));
         assert!(first(&call) < first(&quiet), "the call's figure stands on the bar: {:?} {:?}", first(&call), first(&quiet));
         // The marks keep the room the stock bar leaves between them: the
         // signal ends a gap short of the fan, and the fan starts where the

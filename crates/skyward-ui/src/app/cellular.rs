@@ -586,7 +586,7 @@ mod tests {
     fn the_switch_asks_the_provider_and_its_refusal_shows_in_its_own_words() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Cellular, W, H, PPD);
-        app.set_cellular(Some(status("off")));
+        app.set_cellular(Some(Cellular { enabled: false, ..status("off") }));
         assert_eq!(tap(&mut app, &f, &i, Action::Toggle(Switch::Cellular)), vec![Effect::Cellular(true)], "the switch asks for the call");
         // The provider turns the request down, and the page shows what it
         // said rather than a switch that looks as though it worked.
@@ -704,20 +704,25 @@ mod tests {
         let mut app = App::new(Screen::Cellular, W, H, PPD);
         let mut waiting = status("pin_required");
         waiting.pin_retries = Some(2);
+        waiting.pin_request = "812-3".into();
+        waiting.sim_id = "8944".into();
         app.set_cellular(Some(waiting));
         tap(&mut app, &f, &i, Action::OpenPin);
         assert_eq!(app.screen(), Screen::CellularPin, "the PIN is typed on a page of its own");
         assert!(tap(&mut app, &f, &i, Action::Type(Cap::Enter)).is_empty());
-        assert_eq!(toast(&app), Some("请输入 SIM 卡 PIN"), "a PIN the modem cannot take is turned down here");
-        for ch in "12345678".chars() {
+        assert_eq!(toast(&app), Some("请输入 4 到 8 位 SIM 卡 PIN"), "a PIN the modem cannot take is turned down here");
+        for ch in "123456789".chars() {
             tap(&mut app, &f, &i, Action::Type(Cap::Char(ch)));
         }
         assert!(tap(&mut app, &f, &i, Action::Type(Cap::Enter)).is_empty());
-        assert_eq!(toast(&app), Some("请输入 SIM 卡 PIN"), "a PIN is four to eight digits");
-        tap(&mut app, &f, &i, Action::Type(Cap::Backspace));
+        assert_eq!(toast(&app), Some("请输入 4 到 8 位 SIM 卡 PIN"), "a PIN nine digits long is turned down");
+        assert_eq!(app.state.pin.as_str(), "", "a PIN the modem turns down is not kept");
+        for ch in "12345678".chars() {
+            tap(&mut app, &f, &i, Action::Type(Cap::Char(ch)));
+        }
         let fx = tap(&mut app, &f, &i, Action::Type(Cap::Enter));
-        assert!(!format!("{fx:?}").contains("1234567"), "what is printed leaves the PIN out");
-        assert_eq!(fx, vec![Effect::VerifyPin { pin: Secret("1234567".into()), request: "812-3".into(), id: "8944".into() }]);
+        assert!(!format!("{fx:?}").contains("12345678"), "what is printed leaves the PIN out");
+        assert_eq!(fx, vec![Effect::VerifyPin { pin: Secret("12345678".into()), request: "812-3".into(), id: "8944".into() }]);
         assert_eq!(app.state.pin.as_str(), "", "the PIN is not held on to");
         assert_eq!(app.screen(), Screen::Cellular);
     }
