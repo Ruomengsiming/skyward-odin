@@ -148,7 +148,15 @@ jobs:
         id: odin
         if: matrix.device == 'odin'
         run: |
-          sudo apt-get install -y qemu-user-static
+          # The runner's apt cache is as old as its image, and the archive
+          # has since moved on; refresh it before the one package the patch
+          # needs, and try once more if the mirror still hands over a stale
+          # file, so a transient 404 does not fail the whole run.
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static || {
+            sudo apt-get update
+            sudo apt-get install -y qemu-user-static
+          }
           qemu=$(command -v qemu-aarch64-static)
           test -x "$qemu"
           mkdir -p target/aarch64-linux-android/release target/system-init/aarch64-linux-android/release
