@@ -23,7 +23,7 @@ use crate::settings::Settings;
 use crate::term::{self, Term, TermKey};
 use crate::texts;
 use crate::theme::Theme;
-use crate::widgets::{self, Bar, Bolt, Cap, Layer, WlanMark};
+use crate::widgets::{self, Bar, Bolt, Cap, CellMark, Layer, WlanMark};
 use skyward_info::DeviceInfo;
 use skyward_install::{Candidate as FlashCandidate, Event, ImageKind, Outcome, Place as FlashPlace, Reflash, Refusal, Stage, Target as FlashTarget};
 use skyward_net::download::{Failure, Progress};
@@ -40,6 +40,7 @@ use std::collections::BTreeSet;
 mod act;
 mod backup;
 mod brightness;
+mod cellular;
 mod decrypt;
 mod draw;
 mod editing;
@@ -72,6 +73,7 @@ mod wlan;
 
 pub use backup::*;
 pub use brightness::*;
+pub use cellular::*;
 pub use decrypt::*;
 pub use entry::*;
 pub use filesystem::*;
@@ -223,6 +225,14 @@ pub enum Screen {
     /// A network added by hand: its name, how it is protected and its
     /// password, typed on the screen's keyboard.
     WlanAdd,
+    /// Mobile data as the provider outside the recovery keeps it: the switch
+    /// that asks for a data call, the SIM, and what the call was given.
+    Cellular,
+    /// The SIM's PIN, typed on the screen's keyboard.
+    CellularPin,
+    /// The APN the data call is asked for, typed on the screen's keyboard: an
+    /// empty one asks the modem for its own settings.
+    CellularApn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,6 +283,9 @@ pub enum Confirm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MagiskConfirm {
     Install(MagiskChannel),
+    /// Write the newer build the channel answered with over the boot of the
+    /// slot the phone is not running from.
+    Update,
     Uninstall,
 }
 
@@ -355,6 +368,9 @@ pub enum Action {
     /// Patch the system slot's boot with Magisk in one step, on the
     /// channel this names.
     InstallMagisk(MagiskChannel),
+    /// Write the newer Magisk build the channel answered with into the
+    /// boot of the slot the phone is not running from, on a swipe.
+    UpdateMagisk,
     /// Take Magisk out of the system slot's boot and /data/adb, keeping
     /// the recovery-slot watcher so Skyward still starts.
     UninstallMagisk,
@@ -492,6 +508,11 @@ pub enum Action {
     UpdateSkyward,
     /// Stop downloading the build.
     StopSkywardUpdate,
+    /// Open the page a SIM PIN is typed on, while the one that holds the
+    /// data call up waits for it.
+    OpenPin,
+    /// Open the page the data call's APN is typed on.
+    OpenApn,
     /// A control whose work is not wired up yet; touching it says so.
     Unavailable(&'static str),
 }
@@ -745,8 +766,26 @@ pub enum Effect {
     /// carries for `channel` and write it back, telling how it went with
     /// [`App::magisk_installed`].
     InstallMagisk(MagiskChannel),
+    /// Write the newer build the channel answered with over the boot of the
+    /// slot the phone is not running from, telling how it went with
+    /// [`App::magisk_updated`].
+    UpdateMagisk,
     /// Remove Magisk, telling how it went with [`App::magisk_installed`].
     UninstallMagisk,
+    /// Read the mobile data provider's status file, telling what it holds
+    /// with [`App::set_cellular`].
+    ReadCellular,
+    /// Ask the provider for a data call, or for the one it holds to end,
+    /// telling how that went with [`App::cellular_told`].
+    Cellular(bool),
+    /// Give the provider the PIN the SIM waits for, with the request it is
+    /// waiting on and the SIM it was asked of.
+    VerifyPin { pin: Secret, request: String, id: String },
+    /// Dial the data call with `apn`, an empty one asking the modem for its
+    /// own default settings. The provider turns down a change of APN while a
+    /// call is up, so the one it holds ends first; how that went is told with
+    /// [`App::cellular_told`], in the provider's own words where it would not.
+    SetApn(String),
     /// Download `build` and write it into the recovery partitions, telling
     /// how it goes with [`App::skyward_progress`] and
     /// [`App::skyward_ended`].

@@ -179,7 +179,13 @@ tested end to end on the phone:
   QMI path's registration/firmware-crash notes remain in
   [`docs/CELLULAR_HANDOFF.md`](docs/CELLULAR_HANDOFF.md) — **the delivery
   path is the provider, not that CLI**. Full protocol and acceptance
-  details: [`docs/CELLULAR.md`](docs/CELLULAR.md).
+  details: [`docs/CELLULAR.md`](docs/CELLULAR.md). The mobile-data page names
+  the carrier from the serving network's PLMN (`46011` → China Telecom), not
+  from the modem's own operator text, which is not valid UTF-8 on this modem;
+  the SIM's `EF_SPN` is read first when the provider can, but this modem
+  refuses the UIM file read (QMI 48), so the name shown is the PLMN's. The
+  PLMN and the access technology survive a data off→on cycle (they name what
+  the serving cell is, which closing the call does not change).
 - **Adaptation guide**: [`docs/ADAPT_PROMPT.md`](docs/ADAPT_PROMPT.md) — a
   probe-first checklist that turns a device model plus an ADB connection into a
   `devices/<codename>.toml`: KernelSU on GKI 5.10+ phones (Magisk as the
@@ -188,6 +194,23 @@ tested end to end on the phone:
 - **Self-contained build**: the 20 system libraries decryption and Wi-Fi need
   ship in `devices/odin/libs/` (all AOSP-licensed), so a clone produces an
   image with only one external input left — the stock `boot.img`.
+
+## Building with a GitHub token
+
+`skyward-net` sends an `Authorization: Bearer` header on its GitHub requests
+when the build carries `SKYWARD_GITHUB_TOKEN`, so a phone behind a shared
+carrier address does not spend that address's unauthenticated rate limit:
+
+```sh
+SKYWARD_GITHUB_TOKEN=ghp_… cargo build --release -p skyward
+```
+
+The token is read at **compile time** (`crates/skyward-net/src/http.rs`,
+`option_env!("SKYWARD_GITHUB_TOKEN")`) and lives only in the binary the build
+produces. It is never a secret of this repository and never reaches CI: the
+workflow does not set it, and a gate step scans the built binaries and refuses
+the build if one carries a token, so a token build stays a local build. Do not
+commit a build artifact or any file that holds a token value.
 
 ## Installing Skyward
 

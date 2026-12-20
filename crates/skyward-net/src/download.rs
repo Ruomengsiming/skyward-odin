@@ -203,21 +203,31 @@ fn hash_of<D: Digest>(file: &mut File, total: u64, stop: &AtomicBool, progress: 
 /// server, and is not downloaded from.
 pub fn fetch(agent: &ureq::Agent, url: &str, path: &Path, sum: &Sum, length: Option<u64>, stop: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<()> {
     match sum {
-        Sum::Md5(hex) => fetch_as::<Md5>(agent, url, path, hex, length, stop, progress),
-        Sum::Sha256(hex) => fetch_as::<Sha256>(agent, url, path, hex, length, stop, progress),
+        Sum::Md5(hex) => fetch_as::<Md5>(agent, url, path, Some(hex), length, stop, progress),
+        Sum::Sha256(hex) => fetch_as::<Sha256>(agent, url, path, Some(hex), length, stop, progress),
     }
+    .map(|_| ())
 }
 
-/// [`fetch`], with the digest by `D` in hex.
+/// Download `url` to `path` whole, with no digest to hold it against, and
+/// say the SHA-256 of what came. A digest taken here is what was
+/// downloaded; it is not the server's word for what it meant to send, and
+/// says nothing of where the file came from.
+pub fn fetch_unchecked(agent: &ureq::Agent, url: &str, path: &Path, length: Option<u64>, stop: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<String> {
+    fetch_as::<Sha256>(agent, url, path, None, length, stop, progress)
+}
+
+/// [`fetch`], with the digest by `D` in hex where there is one to hold the
+/// package against, saying the digest of what came either way.
 fn fetch_as<D: Digest>(
     agent: &ureq::Agent,
     url: &str,
     path: &Path,
-    sum: &str,
+    sum: Option<&str>,
     length: Option<u64>,
     stop: &AtomicBool,
     progress: &mut dyn FnMut(Progress),
-) -> Result<()> {
+) -> Result<String> {
     let part = partial(path);
     let dir = path.parent().context("a package's path is in a folder")?;
     fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
@@ -293,12 +303,16 @@ fn fetch_as<D: Digest>(
         }
         file.sync_all().with_context(|| format!("write {} through", part.display()))?;
     }
-    if hex::encode(hash.finalize()) != sum.to_lowercase() {
+    let got = hex::encode(hash.finalize());
+    if let Some(want) = sum
+        && got != want.to_lowercase()
+    {
         drop(file);
         fs::remove_file(&part).with_context(|| format!("delete {}", part.display()))?;
         bail!(Damaged);
     }
-    fs::rename(&part, path).with_context(|| format!("name {} {}", part.display(), path.display()))
+    fs::rename(&part, path).with_context(|| format!("name {} {}", part.display(), path.display()))?;
+    Ok(got)
 }
 
 /// The length a response says its body has.
@@ -433,6 +447,21 @@ mod tests {
     #[test]
     fn a_part_is_named_after_its_package() {
         assert_eq!(partial(Path::new("/sdcard/downloaded_rom/a.zip")), Path::new("/sdcard/downloaded_rom/a.zip.part"));
+    }
+
+    /// A download with nothing published to hold it against still says
+    /// what came, and says it as what was downloaded rather than as
+    /// checked.
+    #[test]
+    fn a_download_with_no_digest_published_says_what_it_downloaded() {
+        let body: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+        let (url, _asked) = serving(body.clone(), None);
+        let (dir, path) = package("unchecked");
+        let stop = AtomicBool::new(false);
+        let got = fetch_unchecked(&agent(), &url, &path, None, &stop, &mut |_| {}).unwrap();
+        assert_eq!(got, hex::encode(Sha256::digest(&body)));
+        assert!(fs::read(&path).unwrap() == body, "the package is whole under its own name");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

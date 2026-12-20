@@ -23,8 +23,11 @@ import argparse
 import gzip
 import hashlib
 import os
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 
 PAGE = 4096
 FOOTER_LEN = 64
@@ -44,6 +47,13 @@ COMMANDS = ["system/bin/7za", "system/bin/avbctl", "system/bin/resetprop",
 PROP_DEFAULT = "prop.default"
 TASK_PROFILES = "system/etc/task_profiles.json"
 MTP_RC = "system/etc/init/skyward-mtp.rc"
+# Where the recovery finds the runtime it copies into /data/adb/magisk.
+MAGISK_RUNTIME = "system/bin/magisk-runtime/"
+# The cellular provider, its launcher and the module it loads to ask PIL for
+# the modem.
+PROVIDER = "system/bin/aera-cellular-provider"
+PROVIDER_LAUNCH = "system/bin/aera-cellular-launch.sh"
+MODEM_LOADER = "system/bin/modem_loader.ko"
 BUILD_VERSION = [b"ro.build.version.release",
                 b"ro.build.version.sdk",
                 b"ro.build.version.security_patch",
@@ -332,6 +342,112 @@ def without(props, names):
     return bytes(out)
 
 
+def shell(path):
+    """`path` as one word of a shell's command line."""
+    return "'" + path.replace("'", "'\\''") + "'"
+
+
+def wsl_path(path):
+    """`path` as a WSL shell sees it: a drive letter becomes /mnt/<letter>."""
+    full = os.path.abspath(path)
+    drive, rest = os.path.splitdrive(full)
+    if not drive:
+        return full.replace("\\", "/")
+    return "/mnt/" + drive[0].lower() + rest.replace("\\", "/")
+
+
+def elf_machine(path):
+    """The host an ELF is built for, by its e_machine; None for no ELF."""
+    with open(path, "rb") as f:
+        head = f.read(20)
+    if head[:4] != b"\x7fELF" or len(head) < 20:
+        return None
+    return {0x3E: "x86-64", 0xB7: "aarch64"}.get(
+        struct.unpack_from("<H", head, 18)[0])
+
+
+QEMU_CANDIDATES = [
+    os.environ.get("SKYWARD_ODIN_QEMU") or "",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                 "qemu-aarch64-static"),
+    os.path.join(os.environ.get("TEMP") or "/tmp", "qemu-aarch64-static.exe"),
+]
+
+
+def find_qemu(given):
+    """The static qemu that runs the aarch64 magiskboot the tools carry."""
+    for path in ([given] if given else []) + QEMU_CANDIDATES:
+        if path and os.path.isfile(path):
+            return path
+    raise SystemExit(
+        "magiskboot is an aarch64 Linux program and no static qemu is here to "
+        "run it: name one with --magisk-qemu, or set SKYWARD_ODIN_QEMU")
+
+
+def magisk_patch(image, tools, recoverymode, qemu):
+    """Patch Magisk into `image` (a boot image without its AVB footer) the way
+    Skyward's own `magisk install` patches a slot: copy the image into a work
+    folder, run the channel's boot_patch.sh over it and take the new-boot.img
+    that magiskboot repacks.
+
+    The footer is laid on the result, never on this, so magiskboot works on the
+    bytes its digest covers. Nothing is written outside the work folder, and a
+    failure raises before any image is produced, with all of magiskboot's and
+    boot_patch.sh's own words in the message.
+    """
+    work = tempfile.mkdtemp(prefix="skyward-magisk-")
+    try:
+        copy = os.path.join(work, "tools")
+        os.makedirs(copy)
+        for name in sorted(os.listdir(tools)):
+            path = os.path.join(tools, name)
+            if not os.path.isfile(path):
+                continue
+            with open(path, "rb") as f:
+                data = f.read()
+            # The scripts are checked out with CRLF here, and a shell reads
+            # "in\r" as a syntax error.
+            if name.endswith(".sh"):
+                data = data.replace(b"\r\n", b"\n")
+            with open(os.path.join(copy, name), "wb") as f:
+                f.write(data)
+        boot = os.path.join(work, "magisk-boot.img")
+        with open(boot, "wb") as f:
+            f.write(image)
+        # The channel's magiskboot is built for the phone; run it under a qemu
+        # of this machine when it is not this machine's own program.
+        tool = os.path.join(copy, "magiskboot")
+        machine = elf_machine(tool)
+        if machine == "aarch64":
+            os.rename(tool, os.path.join(copy, "magiskboot.elf"))
+            with open(tool, "wb") as f:
+                f.write(b"#!/bin/sh\nexec " + wsl_path(find_qemu(qemu)).encode()
+                        + b' "$(dirname "$0")/magiskboot.elf" "$@"\n')
+        elif machine != "x86-64":
+            raise SystemExit("%s is no program this runs" % tool)
+        command = ("cd %s && KEEPVERITY=false KEEPFORCEENCRYPT=false "
+                   "PATCHVBMETAFLAG=false RECOVERYMODE=%s sh ./boot_patch.sh %s"
+                   % (shell(wsl_path(copy)), recoverymode, shell(wsl_path(boot))))
+        run = subprocess.run(["wsl.exe", "-e", "bash", "-c", command],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        said = run.stdout.decode("utf-8", "replace").strip()
+        patched = os.path.join(copy, "new-boot.img")
+        if run.returncode != 0 or not os.path.isfile(patched):
+            raise SystemExit("boot_patch.sh left no patched image (exit %d):\n%s"
+                             % (run.returncode, said))
+        with open(patched, "rb") as f:
+            out = f.read()
+        if out[:8] != b"ANDROID!":
+            raise SystemExit("magiskboot's new-boot.img is no boot image:\n%s"
+                             % said)
+        print(said)
+        print("magiskboot repacked the patched boot image: %d bytes, "
+              "RECOVERYMODE=%s" % (len(out), recoverymode))
+        return out
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Pack a Skyward recovery image.")
     ap.add_argument("--stock", required=True,
@@ -357,6 +473,34 @@ def main():
     ap.add_argument("--magisk-alpha-dir", default=None,
                     help="a folder of Magisk alpha's boot-patch tools; added "
                          "under system/bin/magisk-alpha/")
+    ap.add_argument("--magisk-runtime-dir", default=None,
+                    help="a folder of the Magisk runtime a patched system needs "
+                         "(magisk, magisk32, magiskpolicy, busybox, bootctl, …); "
+                         "added under system/bin/magisk-runtime/, which the "
+                         "recovery copies into /data/adb/magisk at its start")
+    ap.add_argument("--patch-magisk", default=None, metavar="DIR",
+                    help="a folder of Magisk's boot-patch tools (magisk-alpha's "
+                         "boot_patch.sh, magiskboot, …): patch Magisk into the "
+                         "boot image, as the recovery's own magisk install does, "
+                         "before the AVB footer is laid on the result")
+    ap.add_argument("--magisk-recoverymode", choices=("true", "false"),
+                    default="false",
+                    help="RECOVERYMODE for --patch-magisk: true has magiskinit "
+                         "chain-load system/bin/recovery on a normal boot, which "
+                         "here is Skyward, so the phone would never start "
+                         "Android; false boots the system's own init (default: "
+                         "false)")
+    ap.add_argument("--magisk-qemu", default=None,
+                    help="the static qemu that runs the aarch64 magiskboot the "
+                         "Magisk tools carry (default: SKYWARD_ODIN_QEMU, then "
+                         "a qemu-aarch64-static beside this program)")
+    ap.add_argument("--provider", default=None, metavar="PATH",
+                    help="the cellular provider binary, added at "
+                         "system/bin/aera-cellular-provider with its launcher "
+                         "beside it; the device config is packed as usual")
+    ap.add_argument("--modem-loader", default=None, metavar="PATH",
+                    help="the kernel module the provider loads to ask PIL for "
+                         "the modem; added at system/bin/modem_loader.ko")
     ap.add_argument("--partition", default="recovery",
                     help="the partition's name, for the footer (default: recovery)")
     ap.add_argument("--out", required=True)
@@ -411,10 +555,46 @@ def main():
             mode = 0o755 if name in ("magiskboot", "magiskinit", "magisk",
                                      "init-ld", "boot_patch.sh",
                                      "util_functions.sh") else 0o644
-            rd.add(prefix + name, mode, read(path))
+            data = read(path)
+            # These are checked out with CRLF here, and the phone's shell reads
+            # "in\r" as a syntax error: boot_patch.sh would not run on the
+            # recovery it is put in for.
+            if name.endswith(".sh"):
+                data = data.replace(b"\r\n", b"\n")
+            rd.add(prefix + name, mode, data)
 
     add_magisk_tools(a.magisk_dir, "system/bin/magisk/")
     add_magisk_tools(a.magisk_alpha_dir, "system/bin/magisk-alpha/")
+
+    # The runtime a system patched with Magisk needs under /data/adb/magisk.
+    # magiskd cannot write magisk32, magiskpolicy, busybox and bootctl for
+    # itself from the ramdisk a patch leaves, so a system booted from such a
+    # ramdisk alone asks to have its runtime repaired at its first start. The
+    # recovery copies these in at its own start, and after the data partition
+    # is opened, so the system finds them where it looks for them.
+    if a.magisk_runtime_dir:
+        for name in sorted(os.listdir(a.magisk_runtime_dir)):
+            path = os.path.join(a.magisk_runtime_dir, name)
+            if not os.path.isfile(path):
+                continue
+            data = read(path)
+            # Magisk runs the scripts itself, and a CR before the newline is a
+            # syntax error to the phone's shell.
+            if name.endswith(".sh"):
+                data = data.replace(b"\r\n", b"\n")
+            rd.add(MAGISK_RUNTIME + name, 0o755, data)
+
+    # The cellular provider, which owns the modem. Its daemon returns at once
+    # unless ro.aera.boot reads 1, so the property is set first and the shell
+    # is then replaced by the daemon.
+    if a.provider:
+        rd.add(PROVIDER, 0o755, read(a.provider))
+        rd.add(PROVIDER_LAUNCH, 0o755,
+               b"#!/system/bin/sh\nsetprop ro.aera.boot 1\n"
+               b"exec /system/bin/aera-cellular-provider\n")
+    # Loaded by the provider (not executed), so it needs no execute bit.
+    if a.modem_loader:
+        rd.add(MODEM_LOADER, 0o644, read(a.modem_loader))
 
     # The stock recovery's own service managers cannot run: they are built
     # against a libvintf the installed system does not ship. Use the
@@ -486,6 +666,13 @@ def main():
 
     ramdisk = rd.encode()
     image = boot_bytes(header, kernel, ramdisk)
+    # Magisk is patched into the boot image, and the footer is laid on what
+    # the patch left: magiskboot rewrites the header, the kernel and the
+    # ramdisk, so a footer laid before it would name the wrong sizes and
+    # cover the wrong bytes.
+    if a.patch_magisk:
+        image = magisk_patch(image, a.patch_magisk, a.magisk_recoverymode,
+                             a.magisk_qemu)
     rollback = stock_rollback_index(stock, a.stock)
     # The salt is the image's own digest, as upstream salts it.
     out = footed(image, a.partition, partition_size,

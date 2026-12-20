@@ -147,7 +147,12 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
   路径的注册/固件崩溃记录仍在
   [`docs/CELLULAR_HANDOFF.md`](docs/CELLULAR_HANDOFF.md) —— **交付路径是
   provider，不是该 CLI**。协议与验收细节见
-  [`docs/CELLULAR.md`](docs/CELLULAR.md)。
+  [`docs/CELLULAR.md`](docs/CELLULAR.md)。移动数据页显示运营商名时用的是服务
+  网络的 PLMN（`46011` → 中国电信），不是 modem 自报的 operator 文本——后者
+  在本机不是合法 UTF-8（显示为乱码）。SIM 的 `EF_SPN` 本应优先，但本机 modem
+  拒绝这条 UIM 读文件请求（QMI 48），所以最终显示的是 PLMN 查表结果。PLMN 与
+  接入制式在数据关→开的循环里保留：它们描述的是当前服务小区，关掉数据呼叫
+  并不会改变这件事。
 - **适配指南** [`docs/ADAPT_PROMPT.md`](docs/ADAPT_PROMPT.md)：探测优先的清单——
   用户只给机型、插上 ADB，就能推出 `devices/<codename>.toml`；GKI 5.10+ 机型
   优先 KernelSU（其余回退 Magisk），KeyMint 与 Keymaster HIDL 由 VINTF 清单判定，
@@ -155,6 +160,22 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 - **源码构建自包含**：解密与 Wi-Fi 依赖的 20 个系统 so 已收进
   `devices/odin/libs/`（全部 AOSP 许可），clone 下来只需再提供一个 stock
   `boot.img` 就能出镜像。
+
+## 带 GitHub token 构建
+
+`skyward-net` 在构建时带了 `SKYWARD_GITHUB_TOKEN` 的话，给 GitHub 请求加
+`Authorization: Bearer` 头。这样手机即使走在运营商共享地址后面，也不用花那个
+地址的匿名速率配额（配额按 token 所属账号计）：
+
+```sh
+SKYWARD_GITHUB_TOKEN=ghp_… cargo build --release -p skyward
+```
+
+token 在**编译期**读取（`crates/skyward-net/src/http.rs` 的
+`option_env!("SKYWARD_GITHUB_TOKEN")`），只存在于构建出的二进制里。它不是本
+仓库的 secret，也不会进 CI：workflow 不设这个变量，另有一道门禁扫描构建产物，
+一旦二进制里带着 token 就让构建失败——所以带 token 的构建只能是本地构建。请
+不要提交构建产物，也不要提交任何含 token 值的文件。
 
 ## 安装 Skyward
 

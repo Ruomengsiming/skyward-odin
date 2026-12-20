@@ -459,6 +459,65 @@ not_found = "未找到该网络"
 failed = "连接失败"
 no_address = "无法获取 IP 地址"
 
+# 由调制解调器读到的 PLMN（运营商的 MCC 与 MNC）所对应的网络：移动数据页面据此
+# 显示运营商名称，调制解调器未给出网络名时的 APN 回落也会读同一张表。表里没有的
+# 网络直接显示 PLMN 数字，因此这里不会出现“未知运营商”。
+[carrier]
+china_telecom = "中国电信"
+china_mobile = "中国移动"
+china_unicom = "中国联通"
+
+# 由 recovery 之外的移动数据服务维护的连接：申请数据连接的开关、SIM 卡的 PIN，
+# 以及该连接获得的参数。服务自身的说法原样显示，因此这里不会为本版本不认识的
+# 阶段下任何结论。
+[cellular]
+note = "关闭后数据连接会结束，但调制解调器仍保持开启。"
+connection = "连接"
+state = "状态"
+modem = "调制解调器"
+online = "在线"
+offline = "已关闭"
+unknown = "未知"
+technology = "网络"
+carrier = "运营商"
+signal = "信号"
+enter_pin = "输入 SIM 卡 PIN"
+pin_retries = "剩余尝试次数：{n}"
+unlock = "解锁"
+details = "详情"
+address = "IP 地址"
+gateway = "网关"
+dns = "DNS"
+mtu = "MTU"
+interface = "接口"
+apn = "APN"
+# APN 行及其页面上：连接解析出的 APN，以及它来自何处。留空是这里的常态，
+# 此时向调制解调器索取它自己的默认设置，由 SIM 卡决定，因此本版本不会自己
+# 写入任何运营商的 APN。
+apn_unknown = "尚未解析出 APN"
+apn_from_modem = "由调制解调器的默认设置提供"
+apn_from_profile = "来自 SIM 卡自带的配置"
+apn_from_user = "由你指定"
+apn_how = "留空则使用调制解调器默认设置提供的 APN，由 SIM 卡决定。移动数据开启时，更改会先断开数据连接，再重新拨号；关闭时只留到下次拨号。"
+apn_apply = "应用"
+apn_timeout = "{n} 秒内数据连接未能断开，APN 未更改。"
+# 数据关闭时应用了 APN：名字留到下次拨号，不在这里打开数据。
+apn_kept_off = "已保存。移动数据是关闭的，开启后会用它拨号。"
+off = "已关闭"
+starting = "正在连接"
+connected = "已连接"
+stopping = "正在断开"
+waiting = "等待重试"
+initializing = "正在准备 SIM 卡"
+verifying_pin = "正在校验 SIM 卡 PIN"
+pin_required = "需要 SIM 卡 PIN"
+puk_required = "需要 SIM 卡 PUK"
+blocked = "SIM 卡已锁定"
+absent = "未插入 SIM 卡"
+failed = "出错停止"
+not_running = "移动数据服务未运行。"
+unavailable = "此手机无法使用移动数据：{why}"
+
 [update.unanswered]
 login = "检查更新失败，当前 WLAN 需要先在网页上登录才能访问互联网，Skyward 无法打开网页登录。可以改用无需登录的网络，例如手机热点。"
 offline = "检查更新失败，当前 WLAN 无法访问互联网：{why}"
@@ -493,7 +552,7 @@ new_version_named = "新版本 {version}"
 up_to_date = "已是最新版本"
 current_version = "当前版本"
 online = "在线更新"
-wlan_first = "需先连接 WLAN"
+wlan_first = "需先连接网络（WLAN 或移动数据）"
 checking = "正在检查更新"
 check = "检查更新"
 none_known = "暂无本机的系统更新信息。"
@@ -566,6 +625,13 @@ one_click = "一键安装（稳定版）"
 one_click_alpha = "一键安装（Alpha）"
 uninstall = "卸载 Magisk"
 new_version = "有更新的 Magisk {version}"
+channel_alpha = "alpha 渠道（vvb2060）"
+channel_stable = "稳定版渠道"
+update_checked = "该版本公布了 SHA-256，下载后会先按它校验，再写入任何分区。修补的是当前未运行的那个槽，重启后从它启动。"
+update_unchecked = "该版本没有公布校验值，下载无法与任何东西核对：完成后会显示文件自身的 SHA-256。修补的是当前未运行的那个槽，重启后从它启动。"
+bundled_in_image = "本机 Magisk 随镜像打包（{installed}）"
+bundled_in_image_alpha = "更新请重新出包并刷入镜像。此处只查询官方稳定版渠道，不适用于 alpha 构建。"
+bundled_in_image_note = "更新请重新出包并刷入镜像。"
 
 [screenshot]
 saved = "截图已保存到相册"
@@ -595,10 +661,12 @@ fix = "滑动以修复"
 switch_and_reboot = "滑动以切换并重启"
 remove = "滑动以删除"
 uninstall_magisk = "滑动以卸载 Magisk"
+update_magisk = "滑动以更新 Magisk"
 
 [page]
 home = "主页"
 wlan = "WLAN"
+mobile_data = "移动数据"
 decrypt = "解密"
 advanced = "高级"
 settings = "设置"
@@ -955,6 +1023,7 @@ in_specs = "设置 > 关于本机 > 全部参数与信息"
 
 [search.keys]
 wlan = "wuxianwangluo wxwl wangluo wl lianwang"
+mobile_data = "yidongshuju ydsj liuliang fengwo shoujiwangluo sim 4g 5g"
 dual_boot = "shuangxitong sxt qiehuanxitong qhxt duoxitong dxt"
 install = "anzhuang az shuaji sj"
 from_storage = "congneibucunchuanzhuang cnbccaz neicun"
@@ -1451,6 +1520,7 @@ enter_network_name = "请输入网络名称"
 network_name_long = "网络名称不能超过 {max} 个字符"
 enter_password = "请输入密码"
 password_length = "请输入 8 到 63 位密码"
+sim_pin = "请输入 4 到 8 位 SIM 卡 PIN"
 
 [toast.back]
 wait_or_stop = "请等待完成或停止后再返回"

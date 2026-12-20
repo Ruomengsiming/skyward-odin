@@ -37,6 +37,14 @@ const IPA_IOCTL: libc::c_int = 0x89fd;
 /// IPA's command for the endpoint and pipe ids it reports for data.
 const IPA_REPORT: u32 = 3;
 
+/// The mux id the WDS bind (0x00a2, TLV 0x11) names for the call's link.
+///
+/// One value for both senders, the captured bring-up's last step and
+/// [`Modem::data_path`]. 1 is what the system's own capture binds on this
+/// modem; the 4 that `data_path` used to send is the value the trace shows
+/// for the other mux the RIL opens, not for this link.
+const MUX_ID: u8 = 1;
+
 /// The system RIL's own pre-dial QMI sequence, captured on a working boot.
 ///
 /// One step per line: `<delay_ms> <service> <msg_id_hex> <payload_hex>`.
@@ -44,7 +52,8 @@ const IPA_REPORT: u32 = 3;
 /// refused: the UIM EF reads activate the SIM application, the NAS 0x6C/0x02/
 /// 0x70/0x03/0x75/0xCC cluster is the ARM handshake that brings the serving
 /// system up, and the final WDS 0x00A2 selects the data path. The delays
-/// are the ones the RIL's own trace showed.
+/// are the ones the RIL's own trace showed. That last step's TLV 0x11 is
+/// [`MUX_ID`]; the two are changed together.
 const PROVISION_SPEC: &str = r#"0 DMS 0003 12010001
 41 DMS 002d
 136 UIM 0076 01010000
@@ -105,6 +114,25 @@ fn ipa_link() -> Option<&'static str> {
         }
     }
     None
+}
+
+/// The socket the mobile data daemon listens on, and the sign of it running.
+///
+/// While it is there the daemon owns the modem and the data call, so the dial
+/// below is not the recovery's to make: it would take the same QMI services a
+/// second time and could take down or reconfigure the link the daemon holds.
+const DAEMON_SOCKET: &str = "/dev/socket/aera-cellular";
+
+/// Whether the mobile data daemon is there to be talked to.
+///
+/// Its socket is the cheapest sign of it: the daemon makes it as it starts and
+/// takes it away as it stops, so asking the filesystem costs nothing and waits
+/// for nothing, where opening the socket to see whether it answers would cost
+/// the wait a command takes. A socket a daemon that has gone left behind is
+/// still read as its own, and refused: refusing a dial nothing needs is
+/// cheaper than two dialers on one modem.
+fn daemon_present() -> bool {
+    std::path::Path::new(DAEMON_SOCKET).exists()
 }
 
 /// Ask the IPA driver what it has set up for data.
@@ -182,6 +210,15 @@ pub enum Sim {
     PukRequired,
     /// The card is absent, or its state could not be read.
     Absent,
+}
+
+/// What the modem's system info says about the packet data domain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attach {
+    /// Whether the packet data domain is attached.
+    pub attached: bool,
+    /// The fields as the modem gave them, for the log.
+    pub detail: String,
 }
 
 impl Modem {
@@ -321,7 +358,7 @@ impl Modem {
         }
     }
 
-    /// Poll NAS GetSystemInfo until registration state is REGISTERED (1)
+    /// Poll NAS GetServingSystem until registration state is REGISTERED (1)
     /// or REGISTERED_ROAMING (5), or the deadline passes.
     pub fn wait_registered(&self, max: Duration) -> io::Result<String> {
         let until = Instant::now() + max;
@@ -349,14 +386,16 @@ impl Modem {
     /// not registered means no cell at all, unknown means the operating mode
     /// is stuck.
     ///
-    /// The state lives in NAS GetSystemInfo (0x24) on this modem: DMS has no
-    /// registration-state message (it answers QMI_ERR_NOT_FOUND for 0x32), and
-    /// the serving-system TLV (0x01) carries the state and the network type.
+    /// The state lives in NAS GetServingSystem (0x24) on this modem: DMS has
+    /// no registration-state message (it answers QMI_ERR_NOT_FOUND for 0x32).
+    /// Its serving-system TLV (0x01) is five fields in this order:
+    /// registration state, CS attach state, PS attach state, the selected
+    /// network (3GPP or 3GPP2), and the radio interfaces behind a count.
     pub fn registration(&self) -> io::Result<String> {
         let mut c = Client::new(&self.sock);
         let body = c
             .request(self.nas, 0x0024, &[], REPLY)
-            .map_err(|e| wrap(e, "NAS GetSystemInfo"))?;
+            .map_err(|e| wrap(e, "NAS GetServingSystem"))?;
         if !qmi::result_ok(&body) {
             let code = qmi::error_code(&body);
             // Not-yet-available is the service still coming up; a poll must
@@ -364,31 +403,97 @@ impl Modem {
             if code == QMI_NOT_YET {
                 return Ok("REGISTERING".to_string());
             }
-            let hex: String = body.iter().take(48).map(|b| format!("{b:02x}")).collect();
-            return Err(io::Error::new(io::ErrorKind::Other, format!("NAS refused GetSystemInfo: QMI_ERR_{code} body={hex}")));
+            return Err(refused("NAS refused GetServingSystem", &body));
         }
-        let mut state: Option<u16> = None;
-        let mut rat: Option<u8> = None;
-        for (t, v) in qmi::tlvs(&body) {
-            match t {
-                // Serving system: registration state first octet, network
-                // type second (CDMA voice/data and LTE alike).
-                0x01 if v.len() >= 2 => {
-                    state = Some(u16::from(v[0]));
-                    rat = Some(v[1]);
-                }
-                _ => {}
+        let Some(v) = qmi::tlvs(&body).into_iter().find(|(t, _)| *t == 0x01).map(|(_, v)| v) else {
+            return Ok("no-serving-system-TLV".to_string());
+        };
+        if v.len() < 4 {
+            return Ok("short-serving-system-TLV".to_string());
+        }
+        let count = usize::from(v.get(4).copied().unwrap_or(0));
+        let radio = v.get(5..5 + count).unwrap_or(&[]);
+        Ok(format!(
+            "{} cs={} ps={} network={} radio={}",
+            registration_name(u16::from(v[0])),
+            attach_state(v[1]),
+            attach_state(v[2]),
+            selected_network(v[3]),
+            radio_interfaces(radio),
+        ))
+    }
+
+    /// Whether the packet data domain is attached: the dial's real gate.
+    ///
+    /// Two replies name it. The serving system (0x24) carries the PS attach
+    /// state as the third field of its TLV 0x01, and the system info (0x4d)
+    /// names the service domains: TLV 0x19 is `[Domain Valid][Domain][Service
+    /// Capability Valid][Service Capability]`, and the domain byte is PS (2)
+    /// or CS_PS (3) when data can ride it.
+    ///
+    /// TLV 0x14 is the LTE service status — `[Service Status][True Service
+    /// Status][Preferred Data Path]` — with no attach bit in it, so it is
+    /// reported and not gated on: this carrier's data is 5G, where the LTE
+    /// fields say nothing.
+    pub fn attach(&self) -> io::Result<Attach> {
+        let mut c = Client::new(&self.sock);
+        let serving = c
+            .request(self.nas, 0x0024, &[], REPLY)
+            .map_err(|e| wrap(e, "NAS GetServingSystem"))?;
+        let info = c
+            .request(self.nas, 0x004d, &[], REPLY)
+            .map_err(|e| wrap(e, "NAS GetSystemInfo"))?;
+        for body in [&serving, &info] {
+            if qmi::result_ok(body) {
+                continue;
             }
+            let code = qmi::error_code(body);
+            if code == QMI_NOT_YET {
+                return Ok(Attach { attached: false, detail: "REGISTERING".to_string() });
+            }
+            return Err(refused("NAS refused the system info", body));
         }
-        let state = match state {
-            Some(n) => registration_name(n),
-            None => "no-state-TLV".to_string(),
+        let tlv = |body: &[u8], want: u8| {
+            qmi::tlvs(body).into_iter().find(|(t, _)| *t == want).map(|(_, v)| v)
         };
-        let rat = match rat {
-            Some(r) => network_type_name(r),
-            None => "rat=none".to_string(),
-        };
-        Ok(format!("{state} {rat}"))
+        let ss = tlv(&serving, 0x01);
+        let (lte, domain, hdr) = (tlv(&info, 0x14), tlv(&info, 0x19), tlv(&info, 0x11));
+        let ps = ss.as_deref().and_then(|v| v.get(2)).copied();
+        // Only what the modem sent is judged: a reply without the domain TLV
+        // is not a refusal on its own.
+        let domain_ok =
+            domain.as_deref().map_or(true, |v| v.len() >= 2 && v[0] == 1 && (v[1] == 2 || v[1] == 3));
+        let hex = |f: Option<&Vec<u8>>| f.map(hex::encode).unwrap_or_else(|| "none".to_string());
+        Ok(Attach {
+            attached: ps == Some(1) && domain_ok,
+            detail: format!(
+                "ps={} domain={} lte={} hdr={}",
+                ps.map(attach_state).unwrap_or_else(|| "none".to_string()),
+                hex(domain.as_ref()),
+                hex(lte.as_ref()),
+                hex(hdr.as_ref()),
+            ),
+        })
+    }
+
+    /// Poll [`attach`] until the packet data domain is up or `max` passes.
+    pub fn wait_attached(&self, max: Duration) -> io::Result<Attach> {
+        let until = Instant::now() + max;
+        loop {
+            let attach = self
+                .attach()
+                .unwrap_or_else(|e| Attach { attached: false, detail: format!("refused: {e}") });
+            if attach.attached {
+                return Ok(attach);
+            }
+            if Instant::now() >= until {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("the packet data domain never attached: {}", attach.detail),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(750));
+        }
     }
 
     /// Enter the SIM's PIN so the card will serve the network.
@@ -419,9 +524,11 @@ impl Modem {
     /// profile call: **no APN TLV**, auth off (0x16=0), IPv4 (0x19=4), and the
     /// 0x35/0x39/0x3d/0x3e preference + ipcfg TLVs (§6.20q Dial B). The APN
     /// is carried in the profile, not the dial. The data path must be bound
-    /// (0x00a2, data service 4) and set to IPv4 (0x004d) before the call.
+    /// (0x00a2, under [`MUX_ID`]) and set to IPv4 (0x004d) before the call.
     ///
-    /// `apn` names the call in the log only; the profile carries it.
+    /// `apn` names the call in the log only; the profile carries it. It is
+    /// never empty here: [`connect`] turns an empty one away, since a call
+    /// without an APN rides the profile the modem holds rather than the SIM's.
     ///
     /// Returns the rmnet interface the call rides on.
     pub fn dial(&self, _apn: &str, sim: Sim) -> io::Result<String> {
@@ -429,7 +536,8 @@ impl Modem {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the SIM wants its PIN"));
         }
         // The rmnet modules must be loaded for the link and the data path.
-        for module in ["rmnet_ctl", "ipanetm", "rmnet_core"] {
+        // This device carries no ipanetm; the set is the one its boot loads.
+        for module in ["rmnet_ctl", "rmnet_core", "rmnet_offload", "rmnet_shs"] {
             if let Err(e) = load_module(module) {
                 eprintln!("cellular: {e}");
             }
@@ -458,7 +566,11 @@ impl Modem {
         let mut c = Client::new(&self.sock);
         let body = c.request(self.wds, 0x0020, &content, REPLY).map_err(|e| wrap(e, "WDS StartNetworkInterface"))?;
         if !qmi::result_ok(&body) {
-            return Err(refused("the modem refused the data call", &body));
+            // The modem names why in its own TLVs, not in the result code;
+            // when it leaves them out, that absence is the finding.
+            let reason = call_reason(&body);
+            let _ = skyward_sys::kmsg(&format!("cellular: the data call was refused: {reason}"));
+            return Err(refused(&format!("the modem refused the data call: {reason}"), &body));
         }
         // The call is up; make or find the rmnet interface it rides on.
         self.create_interface()
@@ -477,16 +589,25 @@ impl Modem {
     /// The rmnet interface to dial with, creating it if the modem has not.
     ///
     /// The system RIL makes `rmnet_data*` children of the IPA link; in the
-    /// recovery none are made, so AERA's dial creates its own. The existing
-    /// name is preferred (the kernel may have made one on attach), then the
-    /// AERA-named link is attempted, under whichever IPA link the modem owns.
+    /// recovery none are made, so the dial here makes its own. The existing
+    /// name is preferred (the kernel may have made one on attach), then a link
+    /// under the recovery's own name, under whichever IPA link the modem owns.
     pub fn create_interface(&self) -> io::Result<String> {
         if let Some(name) = self.interface() {
             return Ok(name);
         }
-        let name = "rmnet_aera";
+        // The link this dial makes is named for the recovery, and the name has
+        // to stay distinct: `rmnet_aera` is the mobile data daemon's own, and
+        // a link made under that name here would be the one the daemon holds
+        // — this dial could then delete or reconfigure it from under it.
+        let name = "rmnet_skyward";
         let parent = ipa_link()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no rmnet_ipa link to carry the data"))?;
+        // A child link cannot ride a link the kernel has down, and the
+        // recovery leaves the IPA link as its driver made it.
+        if let Err(e) = iface::set_up(parent, true) {
+            eprintln!("cellular: {e}");
+        }
         iface::create_rmnet_link(name, parent)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("create {name}: {e}")))?;
         Ok(name.to_string())
@@ -524,13 +645,12 @@ impl Modem {
 
     /// Bind the data path the modem's driver will move the call over.
     ///
-    /// AERA's dial: the WDS data-path bind (0x00a2) is refused with
+    /// AERA's dial: the WDS bind (0x00a2, Bind Mux Data Port) is refused with
     /// QMI_ERR_NO_MEMORY until the IPA endpoint is set up first. This modem's
-    /// system RIL sends the same 0x00a2; `endpoint` is the value the IPA
-    /// driver reports (or 1, which the system RIL uses on this device).
-    ///
-    /// The TLV 0x11 octet is the data service the bind is for. The system's
-    /// successful dial binds data service 4 (the CT CDMA/PS path), not 1.
+    /// system RIL sends the same 0x00a2; `endpoint` is the interface number
+    /// the IPA driver reports (or 1, which the system RIL uses on this
+    /// device). TLV 0x10 is `{Endpoint Type, Interface Number}`, TLV 0x11 the
+    /// [`MUX_ID`] the same bind in the captured bring-up names.
     pub fn data_path(&self, endpoint: u32) -> io::Result<()> {
         let mut c = Client::new(&self.sock);
         let mut content = Vec::new();
@@ -538,14 +658,15 @@ impl Modem {
         ep.extend_from_slice(&4u32.to_le_bytes());
         ep.extend_from_slice(&endpoint.to_le_bytes());
         tlv(&mut content, 0x10, &ep);
-        tlv(&mut content, 0x11, &[4]);
-        let body = c.request(self.wds, 0x00a2, &content, REPLY).map_err(|e| wrap(e, "WDS BindDataPath"))?;
+        tlv(&mut content, 0x11, &[MUX_ID]);
+        let body = c.request(self.wds, 0x00a2, &content, REPLY).map_err(|e| wrap(e, "WDS BindMuxDataPort"))?;
         if !qmi::result_ok(&body) {
             return Err(refused("the modem refused the data path", &body));
         }
+        // WDS Set IP Family (0x004d): TLV 0x01 is the preference, 4 IPv4.
         let family = [0x01, 0x01, 0x00, 0x04];
-        let body = c.request(self.wds, 0x004d, &family, REPLY).map_err(|e| wrap(e, "WDS SetDataFormat"))?;
-        if qmi::result_ok(&body) { Ok(()) } else { Err(refused("the modem refused the data format", &body)) }
+        let body = c.request(self.wds, 0x004d, &family, REPLY).map_err(|e| wrap(e, "WDS SetIPFamily"))?;
+        if qmi::result_ok(&body) { Ok(()) } else { Err(refused("the modem refused the IP family", &body)) }
     }
 
     /// Read the address the modem gave the interface and put it there.
@@ -585,13 +706,16 @@ impl Modem {
         }
 
         // The DNS the modem reports goes where the recovery's resolvers
-        // look for a link's own, beside the WLAN's rather than over it.
+        // look for a link's own: under [`skyward_sys::RUN`], which is where
+        // the pages read `cellular-dns` from, and beside the WLAN's file
+        // rather than over it.
         let mut text = String::new();
         for ip in &s.dns {
             text.push_str(&ip.to_string());
             text.push('\n');
         }
-        let _ = std::fs::write("/run/cellular-dns", text);
+        let _ = std::fs::create_dir_all(skyward_sys::RUN);
+        let _ = std::fs::write(std::path::Path::new(skyward_sys::RUN).join("cellular-dns"), text);
         Ok(())
     }
 
@@ -723,7 +847,7 @@ fn octets16(b: &[u8]) -> io::Result<std::net::Ipv6Addr> {
     Ok(std::net::Ipv6Addr::from(a))
 }
 
-/// Name the modem's registration state from DMS's code for it.
+/// Name the modem's registration state from NAS's code for it.
 fn registration_name(state: u16) -> String {
     match state {
         0 => "NOT_REGISTERED".to_string(),
@@ -736,27 +860,46 @@ fn registration_name(state: u16) -> String {
     }
 }
 
-/// Name the network type byte the serving-system TLV reports.
-///
-/// This device is China Telecom's CDMA+LTE ("genma1x") modem, so the CDMA and
-/// EVDO values are the ones that turn up; LTE is what the ctnet APN wants.
-fn network_type_name(rat: u8) -> String {
-    match rat {
+/// Name a `QmiNasAttachState` byte: 1 is attached, 2 is detached.
+fn attach_state(state: u8) -> String {
+    match state {
         0x00 => "UNKNOWN".to_string(),
+        0x01 => "ATTACHED".to_string(),
+        0x02 => "DETACHED".to_string(),
+        _ => format!("STATE_{state:#04x}"),
+    }
+}
+
+/// Name the selected network byte of the serving-system TLV.
+fn selected_network(network: u8) -> String {
+    match network {
+        0x00 => "UNKNOWN".to_string(),
+        0x01 => "3GPP2".to_string(),
+        0x02 => "3GPP".to_string(),
+        _ => format!("NETWORK_{network:#04x}"),
+    }
+}
+
+/// Name the radio interfaces the serving-system TLV lists.
+fn radio_interfaces(list: &[u8]) -> String {
+    if list.is_empty() {
+        return "NONE".to_string();
+    }
+    list.iter().map(|r| radio_interface(*r)).collect::<Vec<_>>().join("+")
+}
+
+/// Name a `QmiNasRadioInterface` byte.
+fn radio_interface(rat: u8) -> String {
+    match rat {
+        0x00 => "NONE".to_string(),
         0x01 => "CDMA_1X".to_string(),
-        0x02 => "CDMA_1X_EVDO".to_string(),
-        0x03 => "CDMA_1X_EVDO_REV0".to_string(),
-        0x04 => "CDMA_1X_EVDO_REVA".to_string(),
-        0x05 => "CDMA_1X_EVDO_REVB".to_string(),
-        0x06 => "CDMA_1X_EVDO_REVC".to_string(),
-        0x07 => "CDMA_1X_EVDO_REVD".to_string(),
-        0x08 => "GSM".to_string(),
-        0x09 => "EDGE".to_string(),
-        0x0a => "WCDMA".to_string(),
-        0x0b => "HSDPA".to_string(),
-        0x0c => "HSUPA".to_string(),
-        0x0d => "LTE".to_string(),
-        0x0e => "LTE_CA".to_string(),
+        0x02 => "CDMA_1XEVDO".to_string(),
+        0x03 => "AMPS".to_string(),
+        0x04 => "GSM".to_string(),
+        0x05 => "UMTS".to_string(),
+        0x08 => "LTE".to_string(),
+        0x09 => "TD_SCDMA".to_string(),
+        0x0c => "5GNR".to_string(),
         _ => format!("RAT_{rat:#04x}"),
     }
 }
@@ -776,7 +919,6 @@ pub fn probe_registration() -> io::Result<String> {
         .raw(modem.nas, 0x0024, &[], REPLY)
         .map_err(|e| wrap(e, "NAS GetSystemInfo"))?;
     let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-    let reg = modem.registration().unwrap_or_else(|e| format!("refused: {e}"));
     // Which node and port each service lives on: the ports the modem
     // assigned this boot, so a stale port shows up right here.
     let ports = format!(
@@ -786,7 +928,104 @@ pub fn probe_registration() -> io::Result<String> {
         modem.uim.node, modem.uim.port,
         modem.wds.node, modem.wds.port,
     );
-    Ok(format!("sim={sim:?} {reg} {ports} raw={hex}"))
+    Ok(format!("sim={sim:?} {} {ports} raw={hex}", state_line(&modem)))
+}
+
+/// Report the fields the dial is gated on, without setting anything.
+///
+/// The one-shot answer to "why does the call refuse": the serving system's
+/// registration, CS and PS attach states and the radio the modem camped on,
+/// then the packet domain's own view of itself.
+pub fn probe_attach() -> io::Result<String> {
+    Ok(state_line(&Modem::open()?))
+}
+
+/// The serving system's fields and the packet domain's, on one line.
+fn state_line(modem: &Modem) -> String {
+    let serving = modem.registration().unwrap_or_else(|e| format!("refused: {e}"));
+    // The serving state is the reference; the packet domain is the gate.
+    let attach = modem
+        .attach()
+        .map(|a| format!("{}{}", if a.attached { "ATTACHED " } else { "DETACHED " }, a.detail))
+        .unwrap_or_else(|e| format!("refused: {e}"));
+    format!("{serving} ps={attach}")
+}
+
+/// The captured probe SETs the device tests left as their result.
+///
+/// Each was accepted by the modem and changed nothing about the packet
+/// domain, so none of them belongs in the dial; they stay here to make those
+/// tests repeatable.
+const USIM_PROVISION: &str = "0102000001100e00010ca0000000871002ff86ff0389";
+const SYSTEM_RAT_MODE: &str = "1d0800ffffffef00000000";
+const CT_PLMN: &str = "010400cc010b001001000115010008";
+
+/// Send one captured probe SET by name: `usim`, `rat` or `plmn`.
+///
+/// The names are the IDL's: 0x0033 is Set System Selection Preference, 0x0038
+/// Change Provisioning Session, and 0x0044 carries no name in the published
+/// NAS table, so the log says only what it is.
+///
+/// All three are SETs, and all three reconfigure services the mobile data
+/// daemon holds when it is up — the same conflict the dial is refused for, so
+/// the probes are refused on the same sign and in the same words.
+pub fn probe(step: &str) -> io::Result<String> {
+    // Said before the modem is opened, so nothing here is left half started.
+    if daemon_present() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "the mobile data daemon owns the modem ({DAEMON_SOCKET} is there): use its socket commands instead of this probe, or stop it first"
+            ),
+        ));
+    }
+    let modem = Modem::open()?;
+    match step {
+        "usim" => captured(&modem.sock, modem.uim, 0x0038, USIM_PROVISION, "UIM ChangeProvisioningSession"),
+        "rat" => captured(&modem.sock, modem.nas, 0x0033, SYSTEM_RAT_MODE, "NAS SetSystemSelectionPreference"),
+        "plmn" => captured(&modem.sock, modem.nas, 0x0044, CT_PLMN, "NAS 0x0044 PLMN"),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("no probe named {other}: usim, rat or plmn"),
+        )),
+    }
+}
+
+/// Send one captured request and name what the modem answered.
+fn captured(sock: &Socket, ep: Endpoint, msg_id: u16, payload: &str, what: &str) -> io::Result<String> {
+    let bytes = hex::decode(payload)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{what}: {e}")))?;
+    let mut c = Client::new(sock);
+    let body = c.request(ep, msg_id, &bytes, REPLY).map_err(|e| wrap(e, what))?;
+    Ok(if qmi::result_ok(&body) {
+        format!("{what} {msg_id:#06x} {payload}: SUCCESS")
+    } else {
+        format!("{what} {msg_id:#06x} {payload}: QMI_ERR_{} body={}", qmi::error_code(&body), hex::encode(&body))
+    })
+}
+
+/// The end reasons a WDS refusal carries, as the modem gave them.
+///
+/// Start Network Message (0x0020) says why in its own TLVs: 0x10 is the
+/// call-end reason, one `guint16`, and 0x11 the verbose one, a reason type
+/// then a signed reason. The modem leaves both out of the refusal this device
+/// gives, and that absence is the finding, so it is named too.
+fn call_reason(body: &[u8]) -> String {
+    let tlv = |want: u8| qmi::tlvs(body).into_iter().find(|(t, _)| *t == want).map(|(_, v)| v);
+    let (plain, verbose) = (tlv(0x10), tlv(0x11));
+    if plain.is_none() && verbose.is_none() {
+        return "no call-end reason (TLV 0x10 or 0x11)".to_string();
+    }
+    let plain = plain.map(|v| match v.len() {
+        0 => "empty".to_string(),
+        1 => format!("{:#06x}", v[0]),
+        _ => format!("{:#06x}", u16::from_le_bytes([v[0], v[1]])),
+    });
+    format!(
+        "call-end reason={} verbose={}",
+        plain.unwrap_or_else(|| "none".to_string()),
+        verbose.map(|v| hex::encode(&v)).unwrap_or_else(|| "none".to_string()),
+    )
 }
 
 /// Name a refusal: the QMI error code the modem gave, plus its reply.
@@ -799,9 +1038,37 @@ fn refused(what: &str, body: &[u8]) -> io::Error {
 /// Bring the data call up end to end: find the modem, mind the PIN, dial,
 /// and give the interface its address.
 ///
-/// `apn` is the carrier's; `pin` is offered when the card asks for it
+/// `apn` is the carrier's, and has to be named here: this dial carries no APN
+/// of its own, so an empty one would start a call on whatever profile the
+/// modem happens to hold. `pin` is offered when the card asks for it
 /// (方案3: the caller supplies it once and it is used for this session).
+///
+/// Where the mobile data daemon is up, nothing is dialed: it owns the modem
+/// and the call, and this returns at once saying so.
 pub fn connect(apn: &str, pin: Option<&str>) -> io::Result<String> {
+    // The daemon owns the modem and the data call, so this dial is not the
+    // recovery's to make beside it: both would take the same QMI services and
+    // one link, and the daemon's is the one that carries the system's traffic.
+    // Said before anything is opened, so nothing here is left half started.
+    if daemon_present() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "the mobile data daemon owns the modem and the data call ({DAEMON_SOCKET} is there): use its socket commands instead of this CLI, or stop it first"
+            ),
+        ));
+    }
+    // The APN follows the SIM, and this path cannot ask the modem which one
+    // that is: the call it starts carries no APN TLV, so the modem would ride
+    // whichever profile it holds rather than the SIM's. The provider does ask
+    // — it reads the modem's own default settings — so an empty APN belongs
+    // there, and says so instead of dialling blind here.
+    if apn.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no APN: the APN follows the SIM, and the mobile data provider resolves it from the modem's own default settings; name one with --apn to dial here",
+        ));
+    }
     let modem = Modem::open_wait(Duration::from_secs(25))?;
 
     // The modem sits in mode 5 after its bring-up: it will not register and it
@@ -870,7 +1137,9 @@ pub fn connect(apn: &str, pin: Option<&str>) -> io::Result<String> {
     };
 
     // Wait for REGISTERED before dialing — WDS returns QMI_ERR_70 while the
-    // serving system is still SEARCHING or NOT_REGISTERED.
+    // serving system is still SEARCHING or NOT_REGISTERED. The CS state is
+    // only the reference; the dial needs the packet data domain, which is a
+    // separate field of the modem's system info.
     let _ = modem.registration(); // best-effort warm-up
     match modem.wait_registered(Duration::from_secs(25)) {
         Ok(s) => {
@@ -878,6 +1147,15 @@ pub fn connect(apn: &str, pin: Option<&str>) -> io::Result<String> {
         }
         Err(e) => {
             // Still try one dial — SEARCHING sometimes accepts it after PLMN/arm.
+            let _ = skyward_sys::kmsg(&format!("cellular: {e}; attempting dial anyway"));
+        }
+    }
+    match modem.wait_attached(Duration::from_secs(15)) {
+        Ok(a) => {
+            let _ = skyward_sys::kmsg(&format!("cellular: PS attached ({})", a.detail));
+        }
+        Err(e) => {
+            // The dial is still tried: its own refusal is the diagnostic.
             let _ = skyward_sys::kmsg(&format!("cellular: {e}; attempting dial anyway"));
         }
     }

@@ -4,6 +4,21 @@
 //! stand each time that changes, and what a network was joined with once
 //! it is joined. The first network found to reach the internet is asked
 //! the time, which the system clock is set to.
+//!
+//! What a network is joined with is kept in two files, since the two are not
+//! readable at the same time: `/data/misc/wifi/skyward/wifi`, beside the
+//! networks the phone's own system keeps and with the mode and owner that
+//! system's own `WifiConfigStore` keeps them with, which is written only once
+//! that partition is unlocked; and `skyward-wifi` on persist, which is
+//! mounted before the data partition can be read. The second is what lets a
+//! recovery whose data is still locked join a network by itself, with no page
+//! touched and no lock screen password given, which is the whole point of a
+//! recovery whose data is encrypted and stays that way. It is also the price
+//! of that: a password stands in the clear on a partition that is not
+//! encrypted, where a reboot and erasing the user's data leave it, and
+//! whoever takes the phone apart reads it. The `remember` switch of the
+//! configuration turns that price off, at the cost of the WLAN coming up on
+//! nothing by itself.
 
 use anyhow::{bail, ensure, Context, Result};
 use skyward_config::{Firmware, Wlan as Config};
@@ -17,9 +32,10 @@ use skyward_net::supplicant::{self, Bss, Control, Event as Told, Security};
 use skyward_net::wlan::{self, Joined, Link, Next, Power, Stage, Traffic, Wlan};
 use skyward_sys::worker::{self, Teller};
 use std::fs;
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::os::fd::RawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
@@ -43,10 +59,33 @@ const HOME: &str = "/skyward/run/supplicant";
 /// make its socket.
 const WIFI: u32 = 1010;
 
-/// Where the passwords the user has given for networks are kept, one per
-/// line as the network's name in hex, a tab and then the password, on the
-/// phone's persist partition so that they outlive the recovery's own
-/// memory.
+/// The mode both files the passwords are kept in are given: their owner's
+/// alone to read and to write, since what they hold is a password for each
+/// network joined, and the one on persist stands where erasing the user's
+/// data leaves it.
+const PASSWORDS_MODE: u32 = 0o600;
+
+/// The data partition, which the ramdisk stands an empty folder of until the
+/// real one is mounted, so that a folder that exists there says nothing about
+/// whether it is the partition.
+const DATA: &str = "/data";
+
+/// The folder the passwords are kept in on the data partition, and the file
+/// in it: beside the networks the phone's own system keeps, with the mode and
+/// owner its own `WifiConfigStore` keeps them with, so that a password kept
+/// here is kept as well as one kept there. It can be written only once that
+/// partition is unlocked.
+const SAFE: &str = "/data/misc/wifi/skyward";
+
+/// The file in that folder: the shape is this recovery's own, which no other
+/// process reads, so the folder and what it stands in say all there is to say
+/// about it.
+const SAFE_FILE: &str = "wifi";
+
+/// The file the passwords are kept in on the persist partition, which is
+/// mounted before the data partition can be read: the one a start whose data
+/// is still locked joins its networks from.
+const KEPT: &str = "skyward-wifi";
 
 /// The persist partition, mounted where it can be written.
 fn persist() -> Result<PathBuf> {
@@ -58,13 +97,13 @@ fn persist() -> Result<PathBuf> {
     Ok(at.to_path_buf())
 }
 
-/// The passwords saved for networks, by the network's name, read from
-/// persist; a partition that will not read gives none rather than failing
-/// the page that shows the networks.
-pub fn saved_passwords() -> std::collections::HashMap<Vec<u8>, String> {
+/// The passwords kept in the store at `path`, by the network's name, one per
+/// line as the network's name in hex, a tab and then the password. A file
+/// that will not read gives none: a store on a partition that is not
+/// unlocked yet is not a fault to fail the page that shows the networks.
+fn read_passwords(path: PathBuf) -> std::collections::HashMap<Vec<u8>, String> {
     let mut out = std::collections::HashMap::new();
-    let Ok(at) = persist() else { return out };
-    let Ok(text) = fs::read_to_string(at.join("skyward-wifi")) else { return out };
+    let Ok(text) = fs::read_to_string(&path) else { return out };
     for line in text.lines() {
         let Some((name, password)) = line.split_once('\t') else { continue };
         if let Ok(ssid) = hex::decode(name) {
@@ -74,22 +113,230 @@ pub fn saved_passwords() -> std::collections::HashMap<Vec<u8>, String> {
     out
 }
 
-/// Remember `password` for the network called `ssid`, so that joining it
-/// again does not ask for it again.
-pub fn remember_password(ssid: &[u8], password: &str) -> Result<()> {
-    let at = persist()?;
-    let file = at.join("skyward-wifi");
-    let mut saved = saved_passwords();
-    saved.insert(ssid.to_vec(), password.to_string());
+/// Write `saved` into the store at `file`: a new file is written beside the
+/// old one, synced, and moved over it, and made with a mode no one but its
+/// owner reads, since what it holds is a password for each network joined.
+fn write_passwords(file: &Path, saved: &std::collections::HashMap<Vec<u8>, String>) -> Result<()> {
+    let at = file.parent().context("a store of passwords is a file in a folder")?;
+    fs::create_dir_all(at).with_context(|| format!("make {}", at.display()))?;
     let mut text = String::new();
-    for (name, password) in &saved {
+    for (name, password) in saved {
         text.push_str(&hex::encode(name));
         text.push('\t');
         text.push_str(password);
         text.push('\n');
     }
-    fs::write(&file, text).with_context(|| format!("write {}", file.display()))?;
+    let name = file.file_name().expect("a store of passwords is a file").to_string_lossy().into_owned();
+    let writing = at.join(format!("{name}.new"));
+    match fs::remove_file(&writing) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| format!("take away {}", writing.display())),
+        _ => {}
+    }
+    let mut made = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(PASSWORDS_MODE)
+        .open(&writing)
+        .with_context(|| format!("make {}", writing.display()))?;
+    made.write_all(text.as_bytes()).with_context(|| format!("write {}", writing.display()))?;
+    made.sync_all().with_context(|| format!("write {}", writing.display()))?;
+    fs::rename(&writing, file).with_context(|| format!("move {} over {}", writing.display(), file.display()))
+}
+
+/// The store the passwords are kept in on the data partition, where that
+/// partition can be written, and `None` while it is still locked.
+///
+/// Whether it can be written is asked rather than whether its folder is
+/// there: the folder stands in the image before the partition is unlocked,
+/// and a write into it fails until then, so a folder that exists says
+/// nothing about whether the passwords can be kept in it. A file is made
+/// beside the store and taken away again, and what that answers is the
+/// answer.
+///
+/// The partition being mounted is asked first, since writing into the folder
+/// answers nothing while the ramdisk's own empty `/data` stands there: that
+/// one takes the folder and the file both, so a probe finds the store
+/// writable and the passwords are written where the real partition then
+/// covers them up. A start whose data is still closed says so by `/data` not
+/// being a mount point, and gets none.
+fn safe_store() -> Option<PathBuf> {
+    if !skyward_block::mount::is_mount_point(Path::new(DATA)).unwrap_or(false) {
+        return None;
+    }
+    let at = Path::new(SAFE);
+    fs::create_dir_all(at).ok()?;
+    let probe = at.join(".probe");
+    let wrote = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(PASSWORDS_MODE)
+        .open(&probe)
+        .and_then(|mut made| made.write_all(b"\n"));
+    let _ = fs::remove_file(&probe);
+    wrote.ok()?;
+    Some(at.join(SAFE_FILE))
+}
+
+/// The passwords saved for networks, by the network's name, read from both
+/// stores: the one on the data partition first, which is written once the
+/// phone is unlocked and so is the newer of the two, and the one on persist
+/// for the networks it has not got. A partition that will not read gives
+/// none rather than failing the page that shows the networks.
+pub fn saved_passwords() -> std::collections::HashMap<Vec<u8>, String> {
+    let mut out = read_passwords(Path::new(SAFE).join(SAFE_FILE));
+    let Ok(at) = persist() else { return out };
+    for (ssid, password) in read_passwords(at.join(KEPT)) {
+        out.entry(ssid).or_insert(password);
+    }
+    out
+}
+
+/// Remember `password` for the network called `ssid`, so that joining it
+/// again does not ask for it again, and so that the WLAN comes up on it by
+/// itself at the next start. Both stores are written where they can be: the
+/// one on persist always, since that is what a start whose data is still
+/// locked joins from, and the one on the data partition beside the networks
+/// the phone's own system keeps, where that partition is unlocked, so that
+/// the password is kept the way that system keeps its own. Where the
+/// configuration says no password is to be kept, both are taken away instead
+/// and nothing is written.
+pub fn remember_password(ssid: &[u8], password: &str, remember: bool) -> Result<()> {
+    if !remember {
+        forget_passwords()?;
+        return Ok(());
+    }
+    let at = persist()?;
+    let file = at.join(KEPT);
+    let mut saved = read_passwords(file.clone());
+    saved.insert(ssid.to_vec(), password.to_string());
+    write_passwords(&file, &saved)?;
+    // One an earlier build wrote is as open as it was made: the file the
+    // passwords are in is root's alone from here on.
+    lock_passwords()?;
+    if let Some(safe) = safe_store() {
+        // A store that will not take the password is not a password lost,
+        // since persist has it: it is the one the next start reads either
+        // way, and this one is where a phone that stays unlocked finds it.
+        let kept = (|| -> Result<()> {
+            let mut saved = read_passwords(safe.clone());
+            saved.insert(ssid.to_vec(), password.to_string());
+            write_passwords(&safe, &saved)?;
+            give_to_wifi(&safe)
+        })();
+        if let Err(e) = kept {
+            let _ = skyward_sys::kmsg(&format!("the password for the network is kept on persist alone: {e:#}"));
+        }
+    }
     Ok(())
+}
+
+/// What the passwords kept for networks are worth at a start, and again the
+/// moment the data partition comes open: whether any are kept at all, which
+/// the configuration may say they are not, and the ones persist holds kept
+/// where the phone's own system looks for them as well, which can be done
+/// only once the data partition is unlocked. Where the switch says none is
+/// kept, the ones kept before are taken away instead. Nothing is said where
+/// there was nothing to do, since this is asked at every start and at every
+/// opening of the partition; what fails says why in the kernel log and comes
+/// back as an error as well, for a caller that runs once to tell of. How many
+/// passwords were kept, or how many files taken away.
+pub fn keep_passwords(remember: bool) -> Result<usize> {
+    if !remember {
+        return match forget_passwords() {
+            Ok(0) => Ok(0),
+            Ok(n) => {
+                let _ = skyward_sys::kmsg(&format!("wlan: remember is off; the passwords kept before are taken away, in {n} file(s)"));
+                Ok(n)
+            }
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!("the passwords kept for networks are not taken away: {e:#}"));
+                Err(e)
+            }
+        };
+    }
+    match move_passwords() {
+        Ok(0) => Ok(0),
+        Ok(n) => {
+            let _ = skyward_sys::kmsg(&format!("wlan: {n} password(s) kept on persist are kept on the data partition too"));
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = skyward_sys::kmsg(&format!("the passwords kept on persist are not kept on the data partition: {e:#}"));
+            Err(e)
+        }
+    }
+}
+
+/// Take away the passwords kept for networks, from both stores: what the
+/// switch that says none is to be kept leaves to be done, here and at each
+/// start. How many files were taken away.
+fn forget_passwords() -> Result<usize> {
+    let mut files = vec![Path::new(SAFE).join(SAFE_FILE)];
+    if let Ok(at) = persist() {
+        files.push(at.join(KEPT));
+    }
+    let mut gone = 0;
+    for file in files {
+        match fs::remove_file(&file) {
+            Ok(()) => gone += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("take away {}", file.display())),
+        }
+    }
+    Ok(gone)
+}
+
+/// Give a file on the data partition, and the folder it stands in, to the
+/// user the phone's own WLAN stack runs as: the folder is that stack's, and a
+/// file standing in it is kept to the same owner as the networks it keeps
+/// there itself.
+fn give_to_wifi(file: &Path) -> Result<()> {
+    if let Some(at) = file.parent() {
+        std::os::unix::fs::chown(at, Some(WIFI), Some(WIFI)).with_context(|| format!("give {} to wifi", at.display()))?;
+    }
+    std::os::unix::fs::chown(file, Some(WIFI), Some(WIFI)).with_context(|| format!("give {} to wifi", file.display()))
+}
+
+/// Keep the passwords that persist holds in the store on the data partition
+/// too, where that partition can be written and has not got them yet: once
+/// the phone is unlocked they belong where its own system keeps its
+/// networks. What persist holds stays, since the next start may be one whose
+/// data partition is still locked. How many were kept.
+fn move_passwords() -> Result<usize> {
+    let Some(safe) = safe_store() else { return Ok(0) };
+    let Ok(at) = persist() else { return Ok(0) };
+    let mut kept = read_passwords(safe.clone());
+    let mut moved = 0;
+    for (ssid, password) in read_passwords(at.join(KEPT)) {
+        if !kept.contains_key(&ssid) {
+            kept.insert(ssid, password);
+            moved += 1;
+        }
+    }
+    if moved > 0 {
+        write_passwords(&safe, &kept)?;
+        give_to_wifi(&safe)?;
+    }
+    Ok(moved)
+}
+
+/// Give the file the passwords are kept in on persist a mode no one but root
+/// reads, where an earlier build wrote it open to every user of the phone.
+/// The one on the data partition needs no such looking after: it is made
+/// anew with that mode each time it is written.
+fn lock_passwords() -> Result<()> {
+    let at = persist()?;
+    let file = at.join(KEPT);
+    if !file.exists() {
+        return Ok(());
+    }
+    let mode = fs::metadata(&file).with_context(|| format!("look at {}", file.display()))?.permissions().mode();
+    if mode & 0o077 == 0 {
+        return Ok(());
+    }
+    fs::set_permissions(&file, fs::Permissions::from_mode(PASSWORDS_MODE)).with_context(|| format!("keep {} to root", file.display()))?;
+    skyward_sys::kmsg(&format!("the passwords for networks are kept to root: {} was {:o}, is {:o}", file.display(), mode, PASSWORDS_MODE))
 }
 
 /// How long the driver may take to make its interface, the chip's firmware
@@ -115,6 +362,13 @@ const TRAFFIC: Duration = Duration::from_secs(1);
 /// How long after the network gave no address it is asked again.
 const RETRY: Duration = Duration::from_secs(10);
 
+/// How long after a scan left no network joined the WLAN scans again: the
+/// one the phone is to be on may not be in range yet, and a cold driver may
+/// have read none the first time. The wait rises and stays at its longest,
+/// so that a phone left out of range says so once a minute rather than once
+/// a scan.
+const RETRIES: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(30)];
+
 /// What the screen asks of the WLAN.
 pub enum Command {
     On,
@@ -123,6 +377,10 @@ pub enum Command {
     /// The networks every scan from here on asks for by name: those that
     /// hide their names, which no scan finds otherwise.
     Named(Vec<Vec<u8>>),
+    /// The networks the pages keep, with what they were joined with: the
+    /// ones this thread joins by itself where the file on persist does not
+    /// have them, as after a start whose pages were given them back.
+    Kept(Vec<Saved>),
     /// Join a network, one `hidden` from the scans as it was joined
     /// before among them.
     Join { ssid: Vec<u8>, name: String, security: Security, password: String, hidden: bool },
@@ -198,6 +456,9 @@ impl Worker {
                 sought: Sought::default(),
                 named: Vec::new(),
                 trying: None,
+                tries: 0,
+                scan_at: None,
+                kept: Vec::new(),
                 back,
                 tell,
             };
@@ -305,6 +566,13 @@ struct Station {
     /// What the network chosen is being joined with, until it is joined
     /// and the screen is told so, or it refuses the password.
     trying: Option<Saved>,
+    /// How many scans in a row left no network joined, and when the next
+    /// one is due.
+    tries: usize,
+    scan_at: Option<Instant>,
+    /// The networks the pages keep, which this thread joins by itself beside
+    /// those the file on persist holds.
+    kept: Vec<Saved>,
     /// What a thread asking for an address, looking how far the network
     /// reaches, or asking the time, answers to: the thread's own inbox.
     back: Teller<Inbox>,
@@ -347,7 +615,7 @@ impl Station {
         let r = self.running.as_ref()?;
         let poll = matches!(self.state.joined, Some(Joined { stage: Stage::Connected(_), .. })).then(|| r.polled_at + POLL);
         let count = r.lease.as_ref().map(|_| r.counted.map_or_else(Instant::now, |c| c.at + TRAFFIC));
-        [r.lease.as_ref().filter(|_| r.asking.is_none()).map(Held::due), r.retry_at, poll, count].into_iter().flatten().min()
+        [r.lease.as_ref().filter(|_| r.asking.is_none()).map(Held::due), r.retry_at, poll, count, self.scan_at].into_iter().flatten().min()
     }
 
     fn command(&mut self, c: Command) {
@@ -368,6 +636,16 @@ impl Station {
                 }
             }
             Command::Named(named) => self.named = named,
+            Command::Kept(networks) => {
+                let again = self.kept.is_empty() && !networks.is_empty();
+                self.kept = networks;
+                // The first networks the pages keep are looked for at once:
+                // one of them may be the one the phone is to be on, and no
+                // scan has found it since it was kept.
+                if again && self.running.is_some() && self.state.joined.is_none() {
+                    self.command(Command::Scan);
+                }
+            }
             Command::Join { ssid, name, security, password, hidden } => {
                 self.unaddress();
                 // One the last scan did not see may hide its name, as one
@@ -403,6 +681,13 @@ impl Station {
         if self.running.is_some() {
             return;
         }
+        // The file the passwords are kept in is corrected where an earlier
+        // build wrote it open to every user of the phone, whether or not a
+        // network is joined at this start.
+        if let Err(e) = lock_passwords() {
+            let _ = skyward_sys::kmsg(&format!("the passwords for networks are not kept to root: {e:#}"));
+        }
+        self.keep();
         self.state.power = Power::Starting;
         self.tell.tell(Report::Wlan(self.state.clone()));
         match self.start() {
@@ -416,6 +701,14 @@ impl Station {
                 self.state.power = Power::Failed(format!("{e:#}"));
             }
         }
+    }
+
+    /// What the passwords kept for networks are worth at this start: what
+    /// [`keep_passwords`] says of them, said once here since what it says of
+    /// the stores stands until the next one. The pages ask the same of it
+    /// again when the data partition comes open.
+    fn keep(&self) {
+        let _ = keep_passwords(self.cfg.remember);
     }
 
     fn start(&self) -> Result<Running> {
@@ -484,6 +777,8 @@ impl Station {
 
     fn off(&mut self) {
         self.unaddress();
+        self.tries = 0;
+        self.scan_at = None;
         if let Some(mut r) = self.running.take() {
             match r.child.take() {
                 Some(mut child) => end(&mut child, Some(&r.control)),
@@ -558,7 +853,32 @@ impl Station {
         // scan after the WLAN comes up joins the strongest whose password
         // is kept.
         self.auto_join();
+        self.schedule_scan();
         Ok(())
+    }
+
+    /// Look again after a while, where the scan left no network joined or
+    /// the join failed: the network the phone is to be on may come into
+    /// range, and a cold driver may read none the first time. A password
+    /// kept for nothing at all is not looked again for: the pages' own scan
+    /// and their joins come through the inbox either way.
+    fn schedule_scan(&mut self) {
+        let settled = matches!(&self.state.joined, Some(j) if !matches!(j.stage, Stage::Failed | Stage::NotFound));
+        let none_given = self.cfg.networks.is_empty() && saved_passwords().is_empty() && self.kept.iter().all(|n| n.password.0.is_empty());
+        if settled || none_given {
+            self.tries = 0;
+            self.scan_at = None;
+            return;
+        }
+        let wait = RETRIES[self.tries.min(RETRIES.len() - 1)];
+        // Said once, where the network last joined went away: what follows
+        // looks again every half minute until one is joined, and a phone
+        // left out of range says nothing more of it.
+        if self.tries == 0 {
+            let _ = skyward_sys::kmsg(&format!("wlan: no network joined yet; scanning again in {} s", wait.as_secs()));
+        }
+        self.tries += 1;
+        self.scan_at = Some(Instant::now() + wait);
     }
 
     /// Join the strongest network whose password is already saved, when
@@ -571,26 +891,57 @@ impl Station {
         // repeating on the next scan; a wrong password is not.
         match &self.state.joined {
             Some(j) if matches!(j.stage, Stage::Failed | Stage::NotFound) => {
-                let _ = skyward_sys::kmsg(&format!("auto-join: retrying after {:?}", j.stage));
+                if self.tries == 0 {
+                    let _ = skyward_sys::kmsg(&format!("auto-join: retrying after {:?}", j.stage));
+                }
                 self.state.joined = None;
             }
             Some(_) => return,
             None => {}
         }
-        let saved = saved_passwords();
+        let mut saved = saved_passwords();
+        // The networks the configuration gives a password for are joined as
+        // ones joined on the page are, so that a recovery comes up on a
+        // network nothing has joined yet.
+        for preset in &self.cfg.networks {
+            saved.entry(preset.ssid.as_bytes().to_vec()).or_insert_with(|| preset.password.clone());
+        }
+        // So are the networks the pages keep, where the file on persist has
+        // none of them: the pages and this thread are one fact, not two.
+        for network in &self.kept {
+            if !network.password.0.is_empty() {
+                saved.entry(network.ssid.clone()).or_insert_with(|| network.password.0.clone());
+            }
+        }
         if saved.is_empty() {
             let _ = skyward_sys::kmsg("auto-join: no saved passwords");
             return;
         }
-        // A network the scan saw comes first, strongest first; one it did
-        // not is still worth a hidden probe, as the page does by hand.
-        let seen = self.state.networks.iter().find(|n| saved.contains_key(&n.ssid)).cloned();
+        // A network the scan saw comes first, strongest first; the one the
+        // configuration names ahead of those, while it is in range and its
+        // password is kept. One the scan did not see is still worth a hidden
+        // probe, as the page does by hand.
+        let prefer = self.cfg.prefer.as_ref().map(|name| name.as_bytes().to_vec()).filter(|name| saved.contains_key(name));
+        let seen = prefer
+            .as_ref()
+            .and_then(|name| self.state.networks.iter().find(|n| &n.ssid == name))
+            .or_else(|| self.state.networks.iter().find(|n| saved.contains_key(&n.ssid)))
+            .cloned();
+        if let (Some(name), Some(found)) = (&prefer, &seen)
+            && &found.ssid != name
+        {
+            let _ = skyward_sys::kmsg(&format!("wlan: {} is not in range; joining {}", String::from_utf8_lossy(name), found.name));
+        }
         let target = match seen {
             Some(n) => Some((n.ssid, n.name, n.security, false)),
             None => match saved.keys().find(|ssid| !self.state.networks.iter().any(|n| &n.ssid == *ssid)).cloned() {
                 Some(unseen) => {
                     let name = String::from_utf8_lossy(&unseen).into_owned();
-                    Some((unseen, name, skyward_net::supplicant::Security::Psk, true))
+                    // A network the pages keep says how it is protected, and
+                    // whether it hides its name; the file on persist holds
+                    // nothing but the password.
+                    let page = self.kept.iter().find(|n| n.ssid == unseen);
+                    Some((unseen, name, page.map_or(Security::Psk, |n| n.security), page.is_none_or(|n| n.hidden)))
                 }
                 None => None,
             },
@@ -598,18 +949,30 @@ impl Station {
         let Some((ssid, name, security, hidden)) = target else {
             let seen: Vec<String> = self.state.networks.iter().map(|n| n.name.clone()).collect();
             let kept: Vec<String> = saved.keys().map(|k| String::from_utf8_lossy(k).into_owned()).collect();
-            let _ = skyward_sys::kmsg(&format!("auto-join: none of {seen:?} is in {kept:?}"));
+            if self.tries == 0 {
+                let _ = skyward_sys::kmsg(&format!("auto-join: none of {seen:?} is in {kept:?}"));
+            }
             return;
         };
         let Some(password) = saved.get(&ssid).cloned() else { return };
         let record = Saved { ssid: ssid.clone(), security, password: Secret(password), hidden };
         let mut joined = Joined { ssid, name, security, stage: Stage::Joining };
-        if let Err(e) = self.join(&record) {
-            let _ = skyward_sys::kmsg(&format!("auto-joining {} failed: {e:#}", joined.name));
-            joined.stage = Stage::Failed;
-        } else {
-            let _ = skyward_sys::kmsg(&format!("auto-joining {}{}", joined.name, if hidden { " (hidden)" } else { "" }));
-        }
+        // What the network is joined with is told to the screen once the keys
+        // are agreed, as a join asked for on the page is: that is what keeps
+        // the network for the start after this one, in the file the pages
+        // keep theirs in. Without it the WLAN comes up, joins, and is gone
+        // again at the next start.
+        self.trying = match self.join(&record) {
+            Ok(()) => {
+                let _ = skyward_sys::kmsg(&format!("auto-joining {}{}", joined.name, if hidden { " (hidden)" } else { "" }));
+                Some(record)
+            }
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!("auto-joining {} failed: {e:#}", joined.name));
+                joined.stage = Stage::Failed;
+                None
+            }
+        };
         self.state.joined = Some(joined);
     }
 
@@ -705,6 +1068,17 @@ impl Station {
             "{} has {} ({}) through {:?} for {} s, kept again after {} s",
             self.cfg.interface, lease.address, lease.mask, lease.router, lease.seconds, lease.renew
         ));
+        // One line for whoever reads the kernel log to find: the network
+        // joined, and what it gave.
+        if let Some(Joined { name, .. }) = &self.state.joined {
+            let _ = skyward_sys::kmsg(&format!(
+                "wlan: joined {} ip={} gw={} dns={}",
+                name,
+                lease.address,
+                lease.router.map(|r| r.to_string()).unwrap_or_else(|| "none".into()),
+                lease.dns.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")
+            ));
+        }
         *self.servers.lock().expect("the DNS servers are not held by a thread that panicked") = lease.dns.clone();
         // Left for other processes (recovery magisk --check) that cannot
         // see this worker's memory.
@@ -832,10 +1206,23 @@ impl Station {
             self.tell.tell(Report::Traffic(Traffic::default()));
         }
         self.servers.lock().expect("the DNS servers are not held by a thread that panicked").clear();
+        // The file that stands in for those servers goes with them: a reader
+        // that found the WLAN's old servers there would go on asking a
+        // resolver nothing reaches any more, and never fall through to the
+        // cellular data call's own.
+        let _ = fs::remove_file(Path::new(skyward_sys::RUN).join("wlan-dns"));
     }
 
     fn timers(&mut self) {
         let now = Instant::now();
+        // The last scan left no network joined: look again, as the page
+        // would where its scan button was touched.
+        if self.scan_at.is_some_and(|at| now >= at) {
+            self.scan_at = None;
+            if self.running.is_some() {
+                self.command(Command::Scan);
+            }
+        }
         let Some(r) = &mut self.running else { return };
         if r.retry_at.is_some_and(|at| now >= at) {
             r.retry_at = None;

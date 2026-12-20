@@ -40,6 +40,18 @@ impl Resolver for Lookup {
     }
 }
 
+/// The token this build asks GitHub with, read out of the environment when
+/// it was built and so out of the phone's reach: GitHub answers a set number
+/// of questions an hour to an address that asks without one, counted against
+/// the address a network hands out, which is one a carrier's customers
+/// share — and a phone on a WLAN behind a household's address shares it with
+/// every device there. A token is counted against its account instead, so
+/// what the address has spent is not the phone's business. None where the
+/// build carries no token, which asks the way it always did.
+pub fn token() -> Option<&'static str> {
+    option_env!("SKYWARD_GITHUB_TOKEN").map(str::trim).filter(|token| !token.is_empty())
+}
+
 /// An agent that looks names up in `servers`, and gives a server's answer
 /// whatever its status: the caller says what a status means.
 pub fn agent(servers: Servers) -> ureq::Agent {

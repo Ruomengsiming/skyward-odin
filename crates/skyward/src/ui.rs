@@ -5,6 +5,7 @@ use crate::haptics::Haptics;
 use crate::relabel;
 use crate::input::{monotonic_ms, Event, Inputs};
 use crate::merge;
+use crate::mobile;
 use crate::partwork;
 use crate::pty;
 use crate::readings::{Reading, Readings};
@@ -18,7 +19,7 @@ use crate::wlan;
 use anyhow::{anyhow, ensure, Context, Result};
 use skyward_block::fsck::Fixed;
 use skyward_block::{fstab, mount, probe};
-use skyward_config::{DeviceConfig, Service};
+use skyward_config::{DeviceConfig, Service, Wlan as WlanConfig};
 use skyward_crypto::data::{Closed, Opened};
 use skyward_crypto::refused::Refused;
 use skyward_install::asked::{self, Needs};
@@ -31,14 +32,16 @@ use skyward_block::usb::{self, Drive};
 use skyward_net::download::{self, Failure};
 use skyward_net::http::Servers;
 use skyward_net::release::{Installed, Release, Unanswered};
-use skyward_net::saved::SavedNetworks;
+use skyward_net::saved::{Saved, SavedNetworks, Secret};
+use skyward_net::sntp::{self, Sought};
+use skyward_net::supplicant::Security;
 use skyward_net::wlan::{Power as WlanPower, Stage as Joining, Wlan};
 use skyward_sys::sleep::{Sleeper, Slept};
 use skyward_sys::uevent;
 use skyward_systems::Who;
 use skyward_ui::app::{
     App, Asked, BackupAt, BackupEnd, BackupEntry, BackupRefusal, ClashChoice, Data, DownloadEnd, Effect, EraseStop, FileKind, FileOp,
-    FileRow, FileTask, FolderRefused, FsAction, FsRow, Have, Held, ItemEnd, ItemState, JobEnd, Keep, Keys, LeftOut, LeftOutWhy, Log, LogSources,
+    FileRow, FileTask, Flow, FolderRefused, FsAction, FsRow, Have, Held, ItemEnd, ItemState, JobEnd, Keep, Keys, LeftOut, LeftOutWhy, Log, LogSources,
     Missing, MountFailure, NotUnlocked, Part, PartKind, PartStop, Place, RenameRefused, Screen, Shot, SkywardEnd, SkywardStage, Target,
     Touch, UsbDrive, UsbLink, Wipe, DATA_OPENING, DATA_PARTITION, DOWNLOADS, INSTALL_UNFINISHED, USB_DRIVE,
 };
@@ -52,6 +55,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -663,6 +667,60 @@ fn unix_ms_now() -> Result<i64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH).context("the clock is before 1970")?.as_millis() as i64)
 }
 
+/// Ask the time of the servers on the internet over the data call, their
+/// names looked up in `dns`, and set the system clock to it: the note saying
+/// what the clock stands at, or why it was not set. A clock that already
+/// stands at the time the network gave, or past it, is left as it stands:
+/// this ask may cross the WLAN's own, and a clock set back would break the
+/// certificates that stood good.
+fn asked_time(dns: &[std::net::Ipv4Addr]) -> Result<String> {
+    let time = sntp::query(dns).context("ask the time over the data call")?;
+    let now = time.now();
+    let stood = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    if stood >= now {
+        return Ok(format!(
+            "the clock stands at {} ms, past the {} ms {} gave it: it is left as it stands",
+            stood.as_millis(),
+            now.as_millis(),
+            time.server
+        ));
+    }
+    skyward_sys::clock::set(now).context("set the system clock to the time the mobile network gave")?;
+    Ok(format!("clock set to {} ms, as {} at stratum {} gave it; it stood at {} ms", now.as_millis(), time.server, time.stratum, stood.as_millis()))
+}
+
+/// Dial the data call on `apn`, which is empty where the modem's own default
+/// settings are to give it, on the subscription given.
+///
+/// The provider turns down a change of APN or of SIM while a call is up, and
+/// its test is of the two together, so a call already up is ended first:
+/// `disconnect-async` answers at once and ends the call behind its answer, so
+/// what follows waits for the provider's status to report the call down before
+/// asking for the one on the new APN. Asked sooner, the provider turns the
+/// request down as one it is already serving, so the wait ends there with the
+/// page saying why rather than with a second try at a call it cannot take.
+fn set_apn(up: bool, apn: &str, subscription: u8, l: Lang) -> Result<()> {
+    if up {
+        mobile::disconnect_async()?;
+        let began = Instant::now();
+        loop {
+            // A status that cannot be read is a provider that cannot be told
+            // anything either: there is no call left here to wait on.
+            let Some(now) = mobile::status() else { break };
+            // A call is down, and the provider has let go of it, once it says
+            // it is not up and no longer names the teardown it is in.
+            if !now.connected && now.state != "stopping" {
+                break;
+            }
+            if began.elapsed() >= APN_WAIT {
+                return Err(anyhow!("{}", skyward_ui::fmt::apn_timeout(l, APN_WAIT.as_secs())));
+            }
+            std::thread::sleep(APN_POLL);
+        }
+    }
+    mobile::connect(apn, subscription)
+}
+
 /// The USB drive plugged in, and whether it is shown at [`USB_DRIVE`] or
 /// why it could not be.
 struct Plugged {
@@ -1220,6 +1278,65 @@ fn install_options(app: &App) -> Options {
 /// How often the WLAN page scans while it shows.
 const SCAN_EVERY: Duration = Duration::from_secs(10);
 
+/// How often the pages look for what another process changed in the system
+/// beside them, which nothing tells them of: the data partition opened with
+/// `recovery data`, and the WLAN joined with `recovery wlan`. Read cheaply,
+/// once a second.
+const RECONCILE_EVERY: Duration = Duration::from_secs(1);
+
+/// How often the pages look for a join another process left up. The WLAN
+/// stands in a file of its own, read here rather than waited on, and read no
+/// more often than this however often the pages look.
+const ADOPT_EVERY: Duration = Duration::from_secs(1);
+
+/// How often the pages read the mobile data provider's status. It writes the
+/// file as what it says of the phone changes, and a second is as often as the
+/// pages need to see it.
+const CELL_EVERY: Duration = Duration::from_secs(1);
+
+/// The APN the switch asks for where the configuration names none: none.
+///
+/// The APN belongs to the SIM and not to the phone, and this is no carrier's
+/// own model, so a name written here would be wrong for any other carrier's
+/// card. Asked for no APN, the provider resolves it from the modem's own
+/// default settings, which is what follows whatever SIM is in the slot.
+const DEFAULT_APN: &str = "";
+
+/// The SIM the provider is asked for the data call on, by its subscription.
+/// This phone holds one, and it is the first.
+const SUBSCRIPTION: u8 = 1;
+
+/// How long a change of APN waits for the provider to report the call it held
+/// as down before it gives up. The provider ends a call behind its answer to
+/// `disconnect-async`, and a teardown it has to retry waits a second between
+/// tries, so this is far longer than one takes and still ends with the page
+/// saying so rather than with a page that waits forever.
+const APN_WAIT: Duration = Duration::from_secs(20);
+
+/// How often, while it waits, the pages look at the provider's status for the
+/// call to be down: often enough to dial again the moment it is, and rarely
+/// enough that reading the file costs nothing.
+const APN_POLL: Duration = Duration::from_millis(250);
+
+/// How long a start where mobile data's switch was left on waits for the
+/// provider to write a status before it leaves mobile data off. The provider
+/// is started beside the pages and takes the modem through its own start-up,
+/// which is not always done when the pages come up; one that has written
+/// nothing in this long is one this start will not be dialling from, and a
+/// switch that waited on it for ever would be one that never settled.
+const CELLULAR_READY: Duration = Duration::from_secs(120);
+
+/// How long the pages wait before opening the data partition again for one
+/// another process mounted, where a try did not end open: the try costs a
+/// trip to the secure world, and one that fails says why in the kernel log.
+const REOPEN_EVERY: Duration = Duration::from_secs(10);
+
+/// How often the pages ask for Magisk's runtime to be put in place while
+/// the phone says it is not: asked of the partition rather than of a mount
+/// noticed once, so that a start whose data was closed, and a run cut
+/// short, both leave the runtime asked for again.
+const RUNTIME_EVERY: Duration = Duration::from_secs(5);
+
 fn wlan_worker(w: &Option<wlan::Worker>) -> Result<&wlan::Worker> {
     w.as_ref().context("the phone's WLAN is not brought up")
 }
@@ -1356,6 +1473,54 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, k
     }
 }
 
+/// The last reading of the mobile data interface's byte counters, and the
+/// interface it was taken from: a reading of another interface says nothing of
+/// the one that is up now, whose counters start from nought.
+struct Counted {
+    interface: String,
+    rx: u64,
+    tx: u64,
+    /// When they were read, so that what went between two readings is a rate
+    /// over the time that passed, as the WLAN's own counting is, rather than
+    /// over the second hoped for: a tick that came late would otherwise count
+    /// its bytes twice over.
+    at: Instant,
+}
+
+/// How mobile data's bytes went between two readings of the counters the
+/// kernel keeps for its interface, and the reading kept for the next one. A
+/// rise is what says bytes went that way since the reading before, and how far
+/// it rose, over the time that passed, is how many went each second, which is
+/// the throughput the status bar writes; a first reading, of a call that has
+/// just come up or of an interface another has taken the place of, says
+/// nothing, and one that cannot be taken leaves the counters to be read afresh.
+fn counted(interface: Option<&str>, kept: &mut Option<Counted>) -> Flow {
+    let Some(interface) = interface.filter(|name| !name.is_empty()) else {
+        *kept = None;
+        return Flow::default();
+    };
+    let stats = Path::new("/sys/class/net").join(interface).join("statistics");
+    let read = |name: &str| -> Option<u64> {
+        let path = stats.join(name);
+        fs::read_to_string(path).ok()?.trim().parse().ok()
+    };
+    let (Some(rx), Some(tx)) = (read("rx_bytes"), read("tx_bytes")) else {
+        *kept = None;
+        return Flow::default();
+    };
+    let now = Instant::now();
+    let flow = match kept.as_ref().filter(|before| before.interface == interface) {
+        Some(before) => {
+            let secs = now.duration_since(before.at).as_secs_f64();
+            let rate = |total: u64, was: u64| (total.saturating_sub(was) as f64 / secs).round() as u64;
+            Flow { receiving: rx > before.rx, sending: tx > before.tx, rx: rate(rx, before.rx), tx: rate(tx, before.tx) }
+        }
+        None => Flow::default(),
+    };
+    *kept = Some(Counted { interface: interface.to_string(), rx, tx, at: now });
+    flow
+}
+
 /// The pages, and all the loop that runs them holds from one turn to the
 /// next: the panel and what is drawn on it, what the phone tells of
 /// itself, the request from misc, and the work under way, each on a thread
@@ -1473,6 +1638,9 @@ struct Pages<'a> {
     /// The networks the WLAN was last told to ask for by name in its
     /// scans: those kept that hide their names.
     named: Vec<Vec<u8>>,
+    /// The networks the WLAN was last told the pages keep, which it joins
+    /// by itself beside those the file on persist holds.
+    wlan_kept: Vec<Saved>,
     scanned_at: Instant,
     /// Asking the update server, and downloading the full package.
     checker: Option<updates::Worker>,
@@ -1486,6 +1654,46 @@ struct Pages<'a> {
     plugged: Option<Plugged>,
     seen: Option<String>,
     drive_at: Instant,
+    /// When the pages last looked for what another process changed in the
+    /// system beside them, and when they last read the file where the WLAN
+    /// another process joined stands.
+    reconcile_at: Instant,
+    adopt_at: Instant,
+    /// When the pages last read the mobile data provider's status.
+    cellular_at: Instant,
+    /// The last reading of the mobile data interface's byte counters, which
+    /// the status bar's arrows are lit from.
+    cellular_counted: Option<Counted>,
+    /// Whether a data call was up at the last look, so that the time is
+    /// asked once for each call that comes up rather than every turn.
+    cellular_up: bool,
+    /// Whether the system clock has been set from the network, here or by
+    /// the WLAN's own thread, and whether one of the two is asking it now.
+    clock_sought: Sought,
+    /// The time asked over the data call, on a thread of its own, and what
+    /// that ask said once it is over.
+    clock_ask: Option<mpsc::Receiver<Result<String>>>,
+    /// Changing the APN: ending the call the provider holds, waiting for it to
+    /// say the call is down, then asking it for one on the new APN. That wait
+    /// is a thread of its own, whose end is polled from the tick.
+    apn_ask: Option<mpsc::Receiver<Result<()>>>,
+    /// A start where mobile data's switch was left on, waiting for the
+    /// provider to be there to be asked, and when that wait began. The
+    /// provider comes up in its own time and writes its status only once it
+    /// has, so the ask cannot be made once as the pages open: the tick makes
+    /// it, and only once, since the provider retries the call by itself from
+    /// there.
+    cellular_resume: Option<Instant>,
+    /// When the pages last opened the data partition for one another
+    /// process had mounted, where that try did not end open.
+    reopened_at: Option<Instant>,
+    /// Whether the data partition was mounted when the pages last looked, so
+    /// that one mounted beside them is noticed once: what waits for it is
+    /// put in place then, the passwords kept for networks among it.
+    data_mounted: bool,
+    /// When the pages last asked for Magisk's runtime to be put in place
+    /// while the partition was open and the phone said it was not there.
+    runtime_at: Instant,
 }
 
 impl<'a> Pages<'a> {
@@ -1741,6 +1949,7 @@ impl<'a> Pages<'a> {
             servers: Arc::new(Mutex::new(Vec::new())),
             wlan: None,
             named: Vec::new(),
+            wlan_kept: Vec::new(),
             scanned_at: Instant::now(),
             checker: None,
             downloader: None,
@@ -1750,6 +1959,18 @@ impl<'a> Pages<'a> {
             plugged: None,
             seen: None,
             drive_at: Instant::now(),
+            reconcile_at: Instant::now(),
+            adopt_at: Instant::now(),
+            cellular_at: Instant::now(),
+            cellular_counted: None,
+            cellular_up: false,
+            clock_sought: Sought::default(),
+            clock_ask: None,
+            apn_ask: None,
+            cellular_resume: None,
+            reopened_at: None,
+            data_mounted: false,
+            runtime_at: Instant::now(),
         })
     }
 
@@ -1758,6 +1979,14 @@ impl<'a> Pages<'a> {
     /// pages start from.
     fn begin(&mut self) -> Result<()> {
         let cfg = self.cfg;
+        // Magisk's runtime is asked for first, before anything here can
+        // fail and leave the pages unmade: where the data partition is
+        // already open, this is the start the runtime is put in place at,
+        // and a system patched by this recovery then starts with no repair
+        // of it asked for. Where it is closed, the decrypt that opens it
+        // does the same, and the pages ask again while the phone says it is
+        // not there.
+        crate::magisk::ensure_environment_soon(crate::magisk::installed_channel());
         match &self.request.work {
             Work::WipeData { reformat } => {
                 self.eraser = Some(factory_reset(&mut self.app, self.request.keep_memtag_mode, true, reformat.clone())?);
@@ -1872,10 +2101,10 @@ impl<'a> Pages<'a> {
         }
         // Without the bundle of the vendor interface's libraries the
         // supplicant does not start, and the WLAN page says why. The WLAN
-        // comes on where its switch was left on at the start before, and
-        // the pages start with nothing asked of them: work the system asked
-        // for goes on with the WLAN off, and fastboot shows no pages until
-        // it is left.
+        // comes on by itself at this start, on the thread of its own that
+        // the pages then share, so nothing here waits for the driver: work
+        // the system asked for goes on with the WLAN off, and fastboot shows
+        // no pages until it is left.
         if let Some(w) = &cfg.wlan {
             self.app.state.wlan = Some(Wlan::default());
             let modules = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
@@ -1885,13 +2114,28 @@ impl<'a> Pages<'a> {
             });
             self.wlan = Some(wlan::Worker::start(w.clone(), modules, libraries, self.servers.clone())?);
             if !self.fastboot && !self.request.work.lasts() {
-                self.resume_wlan()?;
+                self.start_wlan(w)?;
             }
         }
         self.scanned_at = Instant::now();
         self.app.state.update_server = cfg.update.is_some();
         self.drive_at = Instant::now();
+        // Mobile data's switch was left on, but the provider that holds the
+        // modem is a program of its own that comes up in its own time, and the
+        // status file it writes is the only sign it is there to be asked: the
+        // ask is left to the tick rather than made here, where it would be made
+        // into whatever has not started yet.
+        if self.app.state.cellular_on && !self.fastboot && !self.request.work.lasts() {
+            self.resume_cellular_later()?;
+        }
         Ok(())
+    }
+
+    /// Leave mobile data's call to be asked for from the tick, once the
+    /// provider has written a status this start can trust.
+    fn resume_cellular_later(&mut self) -> Result<()> {
+        self.cellular_resume = Some(Instant::now());
+        skyward_sys::kmsg("mobile data: its switch was left on, so the provider is asked for a call once it is up")
     }
 
     /// One turn of the loop: the page is shown as it stands, the loop waits
@@ -1954,10 +2198,13 @@ impl<'a> Pages<'a> {
         self.merge_told(now)?;
         self.systems_told(now)?;
         self.wlan_told(now)?;
+        self.clock_told()?;
+        self.apn_told()?;
         self.keep_settings(now)?;
         self.updates_told(now)?;
         self.skyward_told(now)?;
         self.decrypt_told(now)?;
+        self.reconcile(now)?;
         self.shell_told()?;
         self.take_in(drive_told, now)?;
         self.offer_storage(now)
@@ -1969,6 +2216,7 @@ impl<'a> Pages<'a> {
     fn tick(&mut self, now: u64) -> Result<()> {
         let effects = self.app.tick(now);
         self.carry_out(effects, now)?;
+        self.resume_cellular(now)?;
         self.read_clock()
     }
 
@@ -2608,6 +2856,9 @@ impl Pages<'_> {
                 self.app.set_traffic(t);
             }
             if said.clock_set {
+                // The clock the WLAN's thread set is the clock the data
+                // call has no reason to ask for again.
+                self.clock_sought.set();
                 self.read_clock()?;
             }
         }
@@ -2619,23 +2870,18 @@ impl Pages<'_> {
                 worker.send(wlan::Command::Named(named.clone()));
                 self.named = named;
             }
+            // The networks the pages keep are the ones the WLAN joins by
+            // itself, beside those the file on persist holds.
+            let wlan_kept = self.app.state.saved.all().to_vec();
+            if wlan_kept != self.wlan_kept {
+                worker.send(wlan::Command::Kept(wlan_kept.clone()));
+                self.wlan_kept = wlan_kept;
+            }
         }
         // A join another process left up (`recovery wlan --keep`) is
-        // adopted when this screen's own thread has not seen one.
-        if !self.app.state.online()
-            && let Some(w) = wlan::load_state()
-        {
-            // The DNS that join gave goes into the servers this screen
-            // looks names up with: CheckMagisk and CheckSkyward ask with
-            // them, and an empty list answers "no DNS server" even online.
-            if let Some(skyward_net::wlan::Joined { stage: skyward_net::wlan::Stage::Connected(link), .. }) = &w.joined {
-                let mut servers = self.servers.lock().expect("the DNS servers are not held by a thread that panicked");
-                if servers.is_empty() {
-                    *servers = link.dns.clone();
-                }
-            }
-            self.app.set_wlan(w, now);
-        }
+        // adopted when this screen's own thread has not seen one, here and
+        // in each turn of the reconciling tick.
+        self.adopt_wlan(now);
         let wlan_on = self.app.state.wlan.as_ref().is_some_and(|w| w.power == WlanPower::On);
         if self.app.screen() == Screen::Wlan && wlan_on && self.scanned_at.elapsed() >= SCAN_EVERY {
             self.scanned_at = Instant::now();
@@ -2792,6 +3038,11 @@ impl Pages<'_> {
                 self.closed = opening.closed;
                 show_closed(&mut self.app, &self.closed, now)?;
                 follow_system_zone(&mut self.app, kept_time_zone()?.as_deref(), &self.info)?;
+                // The data partition is open, so Magisk's runtime can be put
+                // in place now: a recovery flashed over the system and opened
+                // here is the moment the system's first start is spared a
+                // repair of it. Done beside the pages, so they keep up.
+                crate::magisk::ensure_environment_soon(crate::magisk::installed_channel());
             }
             decrypt::Ended::Opened(Err(why)) => {
                 skyward_sys::kmsg(&format!("the data partition stays closed: {why}"))?;
@@ -2849,6 +3100,218 @@ impl Pages<'_> {
                 _ => self.installer = Some(install_asked(self.programs, &self.app, wanted)?),
             }
         }
+        Ok(())
+    }
+
+    /// What another process changed in the system beside the pages, which
+    /// nothing tells them of: the data partition opened with `recovery
+    /// data`, the WLAN joined with `recovery wlan`, and the mobile data the
+    /// provider outside the recovery keeps. Looked for once a second, and
+    /// only ever brought forward: nothing the user has done on the pages is
+    /// taken back.
+    fn reconcile(&mut self, now: u64) -> Result<()> {
+        // Fastboot shows no pages, and its fastbootd has the system's state
+        // to itself until it is left.
+        if self.fastboot || self.reconcile_at.elapsed() < RECONCILE_EVERY {
+            return Ok(());
+        }
+        self.reconcile_at = Instant::now();
+        self.reconcile_data()?;
+        self.adopt_wlan(now);
+        self.adopt_cellular();
+        self.ask_time();
+        Ok(())
+    }
+
+    /// The data partition is mounted where the pages show it closed, as
+    /// another process opened it: the pages open it too, so that they show
+    /// its files rather than wait for a screen lock that is not there. One
+    /// job at a time opens it: while one runs, its end tells the pages where
+    /// the partition stands, and that is taken in first.
+    fn reconcile_data(&mut self) -> Result<()> {
+        // A mount table that does not read leaves the pages as they are, and
+        // the next tick looks again.
+        let Ok(mounted) = mount::is_mount_point(Path::new("/data")) else { return Ok(()) };
+        // Whatever waits for the partition is put in place the moment it is
+        // there, once: the passwords kept for networks, which belong on it
+        // once it is open.
+        let rose = mounted && !self.data_mounted;
+        self.data_mounted = mounted;
+        if rose {
+            skyward_sys::kmsg("the data partition is mounted: what waits for it is put in place")?;
+            // The passwords belong to the layer that unlocks, and fall to it
+            // the moment the partition is open: they are written where the
+            // phone's own system looks for the networks it keeps, which no
+            // start whose data was closed could reach. A store that will not
+            // take them is said in the kernel log alone, since what this
+            // tick cannot do is not the pages' to report.
+            if let Some(w) = &self.cfg.wlan {
+                let _ = wlan::keep_passwords(w.remember);
+            }
+        }
+        // Magisk's runtime is asked for while the phone says it is not in
+        // place, at most every few seconds, rather than at the one moment
+        // the partition is noticed: a system patched without it asks for a
+        // repair of it and has no root until one is made, so nothing here
+        // may wait on an edge that is caught, on a start that reached this
+        // tick, or on a run that began. What is already in place is left as
+        // it is, which is how a healthy start writes nothing.
+        if mounted && self.runtime_at.elapsed() >= RUNTIME_EVERY {
+            // The build the phone runs decides whose runtime is asked of
+            // it: asked of another channel's, the question is never
+            // answered, and the runtime would be written at every tick.
+            let channel = crate::magisk::installed_channel();
+            if crate::magisk::runtime_wanted(channel) {
+                self.runtime_at = Instant::now();
+                crate::magisk::ensure_environment_soon(channel);
+            }
+        }
+        // A partition the pages show as open, as waiting on a screen lock or
+        // as erased whole, stays as it is: work of theirs may be in it.
+        if !mounted || !matches!(self.app.state.data, Data::Closed | Data::Failed(_)) || self.decryptor.is_some() {
+            return Ok(());
+        }
+        // Opening it costs a trip to the secure world, and a try that does
+        // not end open says why in the kernel log: it is not made again at
+        // once.
+        if self.reopened_at.is_some_and(|at| at.elapsed() < REOPEN_EVERY) {
+            return Ok(());
+        }
+        skyward_sys::kmsg("the data partition is mounted, as another process opened it: the pages open it too")?;
+        self.reopened_at = Some(Instant::now());
+        self.app.state.set_data_open();
+        self.app.refresh();
+        self.decryptor = Some(Decryptor::start(decrypt::Job::Open)?);
+        Ok(())
+    }
+
+    /// A join another process left up (`recovery wlan --keep`) is adopted
+    /// when this screen's own thread has not seen one. What is read here
+    /// stands in a file of its own, and is read at most once a second
+    /// however often the pages look. Only where the WLAN stands is taken in:
+    /// its switch, and the networks the user asked for or left, are theirs.
+    fn adopt_wlan(&mut self, now: u64) {
+        if self.app.state.wlan_online() || self.adopt_at.elapsed() < ADOPT_EVERY {
+            return;
+        }
+        self.adopt_at = Instant::now();
+        let Some(w) = wlan::load_state() else { return };
+        // The DNS that join gave goes into the servers this screen looks
+        // names up with: CheckMagisk and CheckSkyward ask with them, and an
+        // empty list answers "no DNS server" even online.
+        if let Some(skyward_net::wlan::Joined { stage: skyward_net::wlan::Stage::Connected(link), .. }) = &w.joined {
+            let mut servers = self.servers.lock().expect("the DNS servers are not held by a thread that panicked");
+            if servers.is_empty() {
+                *servers = link.dns.clone();
+            }
+        }
+        self.app.set_wlan(w, now);
+    }
+
+    /// The mobile data provider keeps its own account of the connection in a
+    /// file beside the pages, which is read here rather than waited on. A
+    /// status a provider of an earlier start left, or one whose process has
+    /// gone, is taken as none: what it says of the phone is not so any more.
+    fn adopt_cellular(&mut self) {
+        if self.cellular_at.elapsed() < CELL_EVERY {
+            return;
+        }
+        self.cellular_at = Instant::now();
+        self.app.set_cellular(mobile::status());
+        // What has gone over the data call's interface, which the provider's
+        // status names: read here, from the kernel's own count, so that the
+        // status bar can say which way the bytes go, and how fast, without the
+        // provider having to report it.
+        let interface = self.app.state.cellular.as_ref().and_then(|c| c.link.as_ref()).map(|link| link.interface.as_str());
+        let flow = counted(interface, &mut self.cellular_counted);
+        self.app.set_cellular_flow(flow);
+    }
+
+    /// Ask the servers the time where the data call is the only link the
+    /// phone has: the WLAN's own thread asks it when the WLAN is the link
+    /// that reaches the internet, and goes on asking exactly as it did, so
+    /// this asks only while the WLAN is not up, and once for each call that
+    /// comes up. Without it a phone whose only network is mobile starts
+    /// with a clock days after 1970, and every HTTPS request it makes fails
+    /// the certificates checked against it.
+    fn ask_time(&mut self) {
+        let up = self.app.state.cellular.as_ref().is_some_and(|c| c.connected);
+        let came_up = up && !self.cellular_up;
+        self.cellular_up = up;
+        // An ask already out, or a clock the network set, asks for nothing;
+        // so does a WLAN that may ask it itself.
+        if !came_up || self.app.state.wlan_online() || self.clock_ask.is_some() || !self.clock_sought.online() {
+            return;
+        }
+        // The servers each link leaves for whoever looks a name up: those
+        // the WLAN gave, then those of the call itself, from the provider
+        // that holds the modem where its call is the one up.
+        self.learn_servers();
+        let dns = self.servers.lock().expect("the DNS servers are not held by a thread that panicked").clone();
+        if dns.is_empty() {
+            // Nothing to ask through yet, and the call may still be coming
+            // up: the servers are asked again at the next call that does.
+            // Until one is, the clock stands where the RTC left it, and the
+            // requests checked against it fail as though the network were
+            // down; so the reason is written out rather than left to them.
+            let _ = skyward_sys::kmsg(
+                "the clock was not asked over the data call: no DNS server to ask, as neither the WLAN's lease nor the provider of the call reports one",
+            );
+            self.clock_sought.failed();
+            return;
+        }
+        // A server that does not answer takes seconds to say so, which the
+        // pages go on drawing through: the ask has a thread of its own.
+        let (tell, said) = mpsc::channel();
+        self.clock_ask = Some(said);
+        std::thread::spawn(move || {
+            let _ = tell.send(asked_time(&dns));
+        });
+    }
+
+    /// What asking the time over the data call said: the clock set to it
+    /// and the status bar told at once, or why it was not, which leaves the
+    /// servers to be asked again when a call next comes up.
+    fn clock_told(&mut self) -> Result<()> {
+        let Some(ask) = &self.clock_ask else { return Ok(()) };
+        let said = match ask.try_recv() {
+            Ok(said) => said,
+            Err(mpsc::TryRecvError::Empty) => return Ok(()),
+            Err(mpsc::TryRecvError::Disconnected) => Err(anyhow!("the thread asking the time ended without saying")),
+        };
+        self.clock_ask = None;
+        match said {
+            Ok(note) => {
+                skyward_sys::kmsg(&note)?;
+                self.clock_sought.set();
+                self.read_clock()?;
+            }
+            Err(e) => {
+                skyward_sys::kmsg(&format!("the clock was not set from the mobile network: {e:#}"))?;
+                self.clock_sought.failed();
+            }
+        }
+        Ok(())
+    }
+
+    /// What changing the APN said: the page shows the provider's own words
+    /// where it would not dial the call, or why the call before it did not end
+    /// in time to be changed, and the status is read again so that the page
+    /// shows the call as it stands now rather than as it stood before.
+    fn apn_told(&mut self) -> Result<()> {
+        let Some(ask) = &self.apn_ask else { return Ok(()) };
+        let said = match ask.try_recv() {
+            Ok(said) => said,
+            Err(mpsc::TryRecvError::Empty) => return Ok(()),
+            Err(mpsc::TryRecvError::Disconnected) => Err(anyhow!("the thread changing the APN ended without saying")),
+        };
+        self.apn_ask = None;
+        match &said {
+            Ok(()) => skyward_sys::kmsg("the data call was dialled on the APN asked for")?,
+            Err(e) => skyward_sys::kmsg(&format!("the APN was not changed: {e:#}"))?,
+        }
+        self.app.cellular_told(said.map_err(|e| format!("{e:#}")));
+        self.app.set_cellular(mobile::status());
         Ok(())
     }
 
@@ -2961,6 +3424,113 @@ impl Pages<'_> {
     fn resume_wlan(&mut self) -> Result<()> {
         let effects = self.app.resume_wlan();
         self.carry_out(effects, monotonic_ms())
+    }
+
+    /// Ask the provider for a data call where mobile data's switch was left on
+    /// at the start before, once the provider is there to be asked.
+    ///
+    /// The provider comes up in its own time and writes its status only once it
+    /// has, so the ask cannot be made as the pages open, which is where the
+    /// WLAN's is made: it is made from the tick, on the first turn that finds a
+    /// status this build trusts, and only once, since the provider retries the
+    /// call by itself from the moment it is asked. A status that does not read
+    /// is one of a provider that is not up yet, or not the one of this start,
+    /// and both are waited on rather than asked into the void; a start that
+    /// never finds one gives the ask up, since a switch that waited on a
+    /// provider that is not there for ever would be one that never settled.
+    ///
+    /// Where a call is already asked for or up, the provider has been through
+    /// this start's start-up itself, or the pages came up over a call already
+    /// running: asking again would be turned down as one it is already serving,
+    /// so nothing is asked. A SIM whose PIN or PUK is needed, one that is not
+    /// there, and one that is blocked are none of them things a call can be
+    /// asked past: the ask is given up and the kernel log says why, since the
+    /// page is where a PIN is typed and there is nothing more this start can do.
+    fn resume_cellular(&mut self, now: u64) -> Result<()> {
+        let Some(began) = self.cellular_resume else { return Ok(()) };
+        // The switch was turned off while the wait went on: there is nothing
+        // left to ask for, and a call dialled here would be one made behind a
+        // switch the user has already turned off.
+        if !self.app.state.cellular_on {
+            self.cellular_resume = None;
+            return Ok(());
+        }
+        let Some(status) = mobile::status() else {
+            if began.elapsed() >= CELLULAR_READY {
+                self.cellular_resume = None;
+                skyward_sys::kmsg(&format!(
+                    "mobile data stays off: the provider wrote no status within {} seconds of the pages coming up",
+                    CELLULAR_READY.as_secs()
+                ))?;
+            }
+            return Ok(());
+        };
+        self.cellular_resume = None;
+        if status.enabled || status.connected {
+            skyward_sys::kmsg("mobile data: the provider already holds the call its switch was left on for")?;
+            return Ok(());
+        }
+        if matches!(status.state.as_str(), "pin_required" | "puk_required" | "absent" | "blocked") {
+            skyward_sys::kmsg(&format!("mobile data stays off: the provider is {}, which no call is asked past", status.state))?;
+            return Ok(());
+        }
+        skyward_sys::kmsg("mobile data: its switch was left on, so the provider is asked for a call")?;
+        self.carry_out(vec![Effect::Cellular(true)], now)
+    }
+
+    /// The APN a call is asked on: the one the user last applied, which is the
+    /// ask they made and outranks the one the phone's configuration names; else
+    /// that one, for a phone whose carrier the configuration knows; else none,
+    /// which asks the modem for its own default settings and lets the SIM
+    /// decide. No carrier's name is written here, since an APN belongs to the
+    /// SIM and not to the phone, and a name written here would be wrong for any
+    /// other carrier's card.
+    fn dialled_apn(&self) -> String {
+        let asked = self.app.state.apn_set.trim();
+        match asked.is_empty() {
+            false => asked.to_string(),
+            true => self.cfg.modem.as_ref().and_then(|modem| modem.auto_dial.as_deref()).unwrap_or(DEFAULT_APN).to_string(),
+        }
+    }
+
+    /// The networks the configuration gives the password for, kept where the
+    /// pages keep the ones they join, and then the WLAN brought on by
+    /// itself: where `[wlan] auto` says so, which it does unless the
+    /// configuration says otherwise, or else only where its switch was left
+    /// on at the start before. What the WLAN's thread does about them, the
+    /// driver, the supplicant, the scan and the join, happens behind the
+    /// pages, and a WLAN that will not come up is said in the kernel log and
+    /// nowhere else.
+    fn start_wlan(&mut self, cfg: &WlanConfig) -> Result<()> {
+        let mut saved = self.app.state.saved.clone();
+        // Backwards, as a network kept goes ahead of those kept before it:
+        // the first the configuration names is the one the pages pick first.
+        for network in cfg.networks.iter().rev() {
+            // A network given no password is one that takes none.
+            let security = if network.password.is_empty() { Security::Open } else { Security::Psk };
+            saved.remember(Saved {
+                ssid: network.ssid.as_bytes().to_vec(),
+                security,
+                password: Secret(network.password.clone()),
+                hidden: false,
+            });
+            let _ = skyward_sys::kmsg(&format!("wlan: the configuration gives a password for {}", network.ssid));
+        }
+        self.app.set_saved(saved);
+        // The pages' networks are the ones the WLAN joins by itself beside
+        // those the file on persist holds, and the first ones it is told of
+        // it looks for at once, before its switch is turned on.
+        let wlan_kept = self.app.state.saved.all().to_vec();
+        wlan_worker(&self.wlan)?.send(wlan::Command::Kept(wlan_kept.clone()));
+        self.wlan_kept = wlan_kept;
+        if cfg.auto {
+            self.app.state.wlan_on = true;
+            let _ = skyward_sys::kmsg("wlan: [wlan] auto is on, so the WLAN comes on at this start");
+        } else if !self.app.state.wlan_on {
+            let _ = skyward_sys::kmsg("wlan: [wlan] auto is off and its switch was left off, so the WLAN stays off");
+            return Ok(());
+        }
+        self.resume_wlan()
     }
 
     /// Do what a page asks for, and give what the pages ask for in answer
@@ -3102,9 +3672,13 @@ impl Pages<'_> {
             Effect::JoinWlan { ssid, name, security, password, hidden } => {
                 // A password given for a network is kept, so that joining
                 // it again does not ask for it again; the auto-join reads
-                // what is kept here on the next scan.
-                if !password.0.is_empty() {
-                    let _ = wlan::remember_password(&ssid, &password.0);
+                // what is kept here on the next scan. Where the
+                // configuration says no password is to be kept, what was
+                // kept before is taken away instead.
+                if !password.0.is_empty()
+                    && let Err(e) = wlan::remember_password(&ssid, &password.0, cfg.wlan.as_ref().is_none_or(|w| w.remember))
+                {
+                    let _ = skyward_sys::kmsg(&format!("the password for {name} is not kept: {e:#}"));
                 }
                 wlan_worker(&self.wlan)?.send(wlan::Command::Join { ssid, name, security, password: password.0, hidden })
             }
@@ -3115,52 +3689,29 @@ impl Pages<'_> {
             Effect::CheckSkyward => {
                 ensure!(self.skyward_checker.is_none(), "GitHub is being asked already");
                 let probe = cfg.wlan.as_ref().context("the phone's WLAN is not brought up")?.probe.clone();
-                // A join another process left may not have reached this
-                // screen's worker; the file it left still has the servers.
-                if self.servers.lock().expect("the DNS servers are not held by a thread that panicked").is_empty() {
-                    let mut servers = self.servers.lock().expect("the DNS servers are not held by a thread that panicked");
-                    // The WLAN's own servers, then the cellular data
-                    // call's: each link keeps a file of its own, so a dial
-                    // neither takes the WLAN's nor goes unheard.
-                    for name in ["wlan-dns", "cellular-dns"] {
-                        let Ok(text) = std::fs::read_to_string(std::path::Path::new(skyward_sys::RUN).join(name)) else { continue };
-                        for line in text.lines() {
-                            if let Ok(ip) = line.trim().parse() {
-                                servers.push(ip);
-                            }
-                        }
-                    }
-                }
+                self.learn_servers();
                 let task = updates::Task::CheckSkyward { probe, codename: cfg.device.codename.clone() };
                 self.skyward_checker = Some(updates::Worker::start(task, self.servers.clone())?);
             }
             Effect::ReadMagisk => self.app.magisk_read(read_magisk()),
             Effect::CheckMagisk => {
-                let running = crate::magisk::installed().map(|i| i.version_code).unwrap_or(0);
-                // The same DNS the WLAN lease gave, not an empty list:
-                // an empty list answers "no DNS server" even online.
-                // A join another process left may not have reached this
-                // screen's worker; the file it left still has the servers.
-                if self.servers.lock().expect("the DNS servers are not held by a thread that panicked").is_empty() {
-                    let mut servers = self.servers.lock().expect("the DNS servers are not held by a thread that panicked");
-                    // The WLAN's own servers, then the cellular data
-                    // call's: each link keeps a file of its own, so a dial
-                    // neither takes the WLAN's nor goes unheard.
-                    for name in ["wlan-dns", "cellular-dns"] {
-                        let Ok(text) = std::fs::read_to_string(std::path::Path::new(skyward_sys::RUN).join(name)) else { continue };
-                        for line in text.lines() {
-                            if let Ok(ip) = line.trim().parse() {
-                                servers.push(ip);
-                            }
-                        }
-                    }
-                }
+                let installed = crate::magisk::installed();
+                let running = installed.as_ref().map(|i| i.version_code).unwrap_or(0);
+                // The build the answer is compared with, which is also what
+                // says which channel to ask: an alpha is asked of the fork
+                // that builds it, and any other build of Magisk's stable
+                // channel. Its own words name the channel, so the check and
+                // the page agree on which build is the one installed.
+                let build = installed.map(|i| i.version).unwrap_or_default();
+                self.learn_servers();
                 let agent = skyward_net::http::agent(self.servers.clone());
-                let answer = skyward_net::magisk::ask(&agent, running).map(|n| skyward_ui::app::MagiskNewest {
+                let answer = skyward_net::magisk::ask_installed(&agent, &build, running).map(|n| skyward_ui::app::MagiskNewest {
                     version: n.version,
                     version_code: n.version_code,
                     url: n.url,
+                    sha256: n.sha256,
                     newer: n.newer,
+                    installed: build,
                 });
                 self.app.magisk_checked(answer.map_err(|e| format!("{e:#}")));
             }
@@ -3195,6 +3746,44 @@ impl Pages<'_> {
                     }
                 }
             }
+            // The build the channel answered with is downloaded and written
+            // to a boot partition here, on the page's own thread as the
+            // install is: the page says how it went through the toast when
+            // it is done, and an error stays there rather than taking the
+            // whole recovery UI down with it.
+            Effect::UpdateMagisk => {
+                let newest = match &self.app.state.magisk_check {
+                    skyward_ui::app::MagiskCheck::Answered(newest) => newest.clone(),
+                    _ => {
+                        self.app.magisk_updated(Err("the channel has not said which build to write".into()), now);
+                        return Ok(Vec::new());
+                    }
+                };
+                let build = crate::magisk::Build {
+                    version: newest.version,
+                    version_code: newest.version_code,
+                    url: newest.url,
+                    sha256: newest.sha256,
+                };
+                self.learn_servers();
+                let agent = skyward_net::http::agent(self.servers.clone());
+                // The swipe under the row is the only way to this effect, so
+                // what it asked for is taken as confirmed: the write it
+                // leads to is a boot partition, which nothing here can undo.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::magisk::update_one_click(&agent, &build, true)))
+                    .unwrap_or_else(|_| Err(anyhow!("the update panicked")));
+                match outcome {
+                    Ok(note) => {
+                        let _ = skyward_sys::kmsg(&format!("magisk update: {note}"));
+                        self.app.magisk_updated(Ok(note), now);
+                        self.app.magisk_read(read_magisk());
+                    }
+                    Err(e) => {
+                        let _ = skyward_sys::kmsg(&format!("magisk update failed: {e:#}"));
+                        self.app.magisk_updated(Err(format!("{e:#}")), now);
+                    }
+                }
+            }
             Effect::UninstallMagisk => {
                 let outcome = std::panic::catch_unwind(|| crate::magisk::uninstall_one_click())
                     .unwrap_or_else(|_| Err(anyhow!("the uninstall panicked")));
@@ -3208,6 +3797,57 @@ impl Pages<'_> {
                         let _ = skyward_sys::kmsg(&format!("magisk uninstall failed: {e:#}"));
                         self.app.magisk_installed(Err(format!("{e:#}")), now);
                     }
+                }
+            }
+            // The provider's status is read here rather than waited on: the
+            // file is small, and a page that opens on what stands now beats
+            // one that opens on what stood a second ago.
+            Effect::ReadCellular => self.app.set_cellular(mobile::status()),
+            // The provider holds the modem, so what it answers is what the
+            // page shows: nothing where it did as it was asked, and its own
+            // words where it would not.
+            Effect::Cellular(on) => {
+                let asked = match on {
+                    true => {
+                        let apn = self.dialled_apn();
+                        mobile::connect(&apn, SUBSCRIPTION)
+                    }
+                    false => mobile::disconnect_async(),
+                };
+                self.app.cellular_told(asked.map_err(|e| format!("{e:#}")));
+            }
+            // A PIN goes to the provider once and is written nowhere: the
+            // field the pages hold was emptied as it was sent, and neither it
+            // nor the answer is logged.
+            Effect::VerifyPin { pin, request, id } => {
+                let asked = mobile::verify_pin(&pin.0, &request, &id);
+                self.app.cellular_told(asked.map_err(|e| format!("{e:#}")));
+            }
+            // A change of APN ends the call the provider holds and dials the
+            // one on the new name, which a teardown can hold for seconds: the
+            // wait runs on a thread of its own, since the pages go on drawing
+            // through it, and what it says is taken in by the tick.
+            Effect::SetApn(apn) => {
+                // One change at a time: the wait for the call the provider
+                // holds to end is not one two of them can share, so a second
+                // ask is left to the change in hand, whose answer the page
+                // shows as the provider wrote it.
+                if self.apn_ask.is_some() {
+                    skyward_sys::kmsg("the APN asked for was left to the change already under way")?;
+                } else {
+                    // A call is ended first where one stands or is being asked
+                    // for, which is what the provider reports of it: the switch
+                    // says what is wanted and not what is there, so a start
+                    // whose provider has written no status asks for a call and
+                    // does not wait for one to end.
+                    let (up, subscription) =
+                        self.app.state.cellular.as_ref().map_or((false, SUBSCRIPTION), |c| (c.enabled || c.connected, c.subscription));
+                    let l = self.app.state.lang;
+                    let (tell, said) = mpsc::channel();
+                    self.apn_ask = Some(said);
+                    std::thread::spawn(move || {
+                        let _ = tell.send(set_apn(up, &apn, subscription, l));
+                    });
                 }
             }
             // The zip goes into the recovery's own folder, which is
@@ -3642,6 +4282,21 @@ impl Pages<'_> {
         Ok(())
     }
 
+    /// Fill the DNS servers the recovery asks with, where the worker this
+    /// screen holds has none: the same servers the WLAN lease gave and the
+    /// call's own, not an empty list, which answers "no DNS server" even
+    /// online. A join another process left may not have reached this screen's
+    /// worker, and the file it left still has them; so does the provider that
+    /// holds the modem, which keeps its servers in its status file rather
+    /// than in a file beside the WLAN's.
+    fn learn_servers(&mut self) {
+        if !self.servers.lock().expect("the DNS servers are not held by a thread that panicked").is_empty() {
+            return;
+        }
+        let mut servers = self.servers.lock().expect("the DNS servers are not held by a thread that panicked");
+        servers.extend(crate::network_servers());
+    }
+
     /// Download `release`'s full package into internal storage.
     fn download(&mut self, release: Release, now: u64) -> Result<()> {
         ensure!(self.downloader.is_none(), "the full package is being downloaded already");
@@ -3674,6 +4329,12 @@ impl Pages<'_> {
         self.app.enter_recovery();
         if let Some(w) = self.systems_worker.as_mut() {
             w.send(systems::Task::Resume);
+        }
+        // Fastboot shows no pages and asks for no call; the pages that come up
+        // here ask for one where the switch was left on, as they do at a start
+        // that came straight to them.
+        if self.app.state.cellular_on && self.cellular_resume.is_none() {
+            self.resume_cellular_later()?;
         }
         self.resume_wlan()
     }

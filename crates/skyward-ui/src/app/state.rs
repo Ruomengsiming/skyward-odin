@@ -270,6 +270,33 @@ pub struct State {
     pub magisk_confirm: Option<MagiskConfirm>,
     /// How fast data went over the network joined in the last second.
     pub traffic: Traffic,
+    /// Mobile data as the provider outside the recovery last told it; none
+    /// while it tells of nothing the pages can trust.
+    pub cellular: Option<Cellular>,
+    /// How mobile data's bytes went between the last two readings of its
+    /// interface's counters.
+    pub cellular_flow: Flow,
+    /// What the provider answered the last command the page sent it with, in
+    /// its own words, where it would not do it.
+    pub cellular_reply: Option<String>,
+    /// The SIM's PIN typed on its page.
+    pub pin: Line,
+    /// The APN typed on its page, which is empty for the automatic one the
+    /// modem's own settings give. It holds what was asked for rather than what
+    /// was resolved, since what is typed is the ask, and it is kept here so
+    /// that it survives a repaint of the page.
+    pub apn: Line,
+    /// Mobile data's switch as it was last turned, which is kept between
+    /// starts: a call is asked for again with the recovery where it was on.
+    pub cellular_on: bool,
+    /// The APN last applied and answered for, which is the name a call is
+    /// asked on and is kept between starts. It stands apart from [`apn`],
+    /// which is the field's draft: what is typed is not what is kept until it
+    /// is applied, and the field is seeded from what the provider reports
+    /// rather than from this, so one cannot stand in for the other.
+    ///
+    /// [`apn`]: State::apn
+    pub apn_set: String,
 }
 
 impl Default for State {
@@ -381,6 +408,13 @@ impl Default for State {
             magisk_confirm: None,
             skyward_job: None,
             traffic: Traffic::default(),
+            cellular: None,
+            cellular_flow: Flow::default(),
+            cellular_reply: None,
+            pin: Line::default(),
+            apn: Line::default(),
+            cellular_on: false,
+            apn_set: String::new(),
         }
     }
 }
@@ -498,9 +532,32 @@ impl State {
         }
     }
 
-    /// Whether a network is joined and has given an address.
-    pub fn online(&self) -> bool {
+    /// The data partition is open where the pages showed it closed, as
+    /// another process opened it (`recovery data`): they wait for it to open
+    /// again and show its files once it has. Nothing goes back: a partition
+    /// the pages show as open, or as erased whole, stays so, as work of
+    /// theirs may be in it.
+    pub fn set_data_open(&mut self) {
+        if matches!(self.data, Data::Closed | Data::Failed(_)) {
+            self.data = Data::Opening;
+        }
+    }
+
+    /// Whether the WLAN is joined and has given an address, which is about
+    /// that link alone: a data call carries nothing it asks about. What
+    /// takes over a join another process left up asks this, and every page
+    /// that only needs a network asks [`Self::online`].
+    pub fn wlan_online(&self) -> bool {
         matches!(&self.wlan, Some(Wlan { joined: Some(j), .. }) if matches!(j.stage, Joining::Connected(_)))
+    }
+
+    /// Whether a network that can carry traffic is up: the WLAN joined and
+    /// addressed, or a data call up on the mobile network. Either one serves
+    /// a page that reaches a server, so no page holds one back for want of
+    /// the other; the two are asked apart because the WLAN is also a thing
+    /// in itself, whose pages work with no call at all.
+    pub fn online(&self) -> bool {
+        self.wlan_online() || self.cellular.as_ref().is_some_and(|c| c.connected)
     }
 
     /// The newest system the update server told of.
@@ -553,9 +610,56 @@ impl State {
     pub fn offers(&self, screen: Screen) -> bool {
         match screen {
             Screen::Wlan => self.wlan.is_some(),
+            Screen::Cellular => self.cellular.is_some(),
             Screen::SkywardUpdate => self.wlan.is_some() && self.recovery_partitions,
             Screen::Systems => self.dual_boot,
             _ => true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::testing::*;
+
+    /// A data call up, as the provider's status file tells of one.
+    fn call_up() -> Cellular {
+        Cellular { available: true, enabled: true, connected: true, state: "connected".into(), ..Cellular::default() }
+    }
+
+    #[test]
+    fn a_page_that_reaches_a_server_is_online_over_either_link() {
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        assert!(!app.state.online(), "a phone with neither link up reaches nothing");
+        assert!(!app.state.wlan_online());
+        // The WLAN joined and addressed, which both answer.
+        app.state.wlan = Some(connected("Skyward"));
+        assert!(app.state.online() && app.state.wlan_online());
+        // Wi-Fi off with a data call up: what the WLAN would have carried,
+        // the call carries, and the pages that reach a server go ahead.
+        app.state.wlan = Some(Wlan::default());
+        app.state.cellular = Some(call_up());
+        assert!(app.state.online(), "a data call is a network of its own");
+        assert!(!app.state.wlan_online(), "though it joins no WLAN");
+        // A call asked for but not up, held back by a SIM PIN: nothing goes.
+        app.state.cellular = Some(Cellular { connected: false, state: "pin_required".into(), ..call_up() });
+        assert!(!app.state.online(), "a call the modem has not raised carries nothing");
+        // A WLAN left joined at an earlier start with no address, and no
+        // call: the record of it is not a network.
+        app.state.cellular = None;
+        app.state.wlan = Some(joined("Skyward", Joining::Joining));
+        assert!(!app.state.online() && !app.state.wlan_online(), "a join under way has given no address yet");
+        app.state.wlan = Some(joined("Skyward", Joining::Addressing));
+        assert!(!app.state.online(), "nor has one asking for its address");
+    }
+
+    #[test]
+    fn the_wlan_alone_is_what_a_join_left_by_another_process_is_taken_over_on() {
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.state.wlan = Some(Wlan::default());
+        app.state.cellular = Some(call_up());
+        assert!(app.state.online());
+        assert!(!app.state.wlan_online(), "a data call is no join to take over, so the WLAN is looked at all the same");
     }
 }

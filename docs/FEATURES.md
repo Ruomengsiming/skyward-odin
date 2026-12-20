@@ -92,6 +92,7 @@
 |------|------|
 | Wi-Fi | 扫描/连接/保存密码（persist 分区）；隐藏网 auto-join；CLI `recovery wlan` |
 | 蜂窝数据 | **端到端已打通（2026-12-20 真机验收）**：`aera-cellular-provider` 守护进程（`mobile_data_odin/`）拥有 modem/QMI/数据呼叫/`rmnet_aera`；首次 connect 时 `finit_module /system/bin/modem_loader.ko` 把 MSS 拉到 `ONLINE`，再走 WDS IPv4 会话 → 创建 `rmnet_aera`（父 `rmnet_ipa0`、mux 1）→ 配地址/网关/DNS。验收 A2/A4/A5/A7 全过：`status.json` `connected:true`、`rmnet_aera` 有 IP、关 wlan0 后 `toybox ping -c 5 223.5.5.5` **5/5 0% loss**、rx_bytes 实增、双默认路由（wlan0 metric 0 / rmnet_aera metric 30000）。socket `/dev/socket/aera-cellular`，状态 `/tmp/aera-cellular/status.json`。CLI `recovery cellular` 在 provider 在时拒绝拨号（正确行为）。Skyward 自带 QMI 路径的注册/固件崩溃问题见 [`docs/CELLULAR_HANDOFF.md`](CELLULAR_HANDOFF.md)——**交付路径是 provider，不是该 CLI**。详见 [`docs/CELLULAR.md`](CELLULAR.md) |
+| 移动数据页 | 设置里的移动数据页：开关、状态（已连接/调制解调器在线/网络/运营商/信号/APN）与详情（IP/网关/DNS）。运营商名来自服务网络的 PLMN 查表（`46011`→中国电信），不是 modem 的 operator 文本（本机非法 UTF-8，乱码）；SIM 的 `EF_SPN` 读不到（本机 modem 拒绝 UIM 读文件，QMI 48），所以 `spn` 分支未在真机跑到。PLMN/制式在数据关→开后保留，`bars`/`signal_dbm`/`signal_valid` 是实时测量 |
 | 检查更新 | Magisk channel / 系统 update server；DNS 从 lease 落盘，CLI 与 UI 共享 |
 | USB | adb、MTP 文件传输 |
 | 触觉 | 见第三节 |

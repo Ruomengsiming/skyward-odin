@@ -59,6 +59,14 @@ impl App {
                 self.refresh();
                 return vec![Effect::Wlan(on)];
             }
+            // The provider holds the modem, so nothing here is assumed of a
+            // request it has not yet answered: the switch shows what its
+            // status file says, and a request it turns down says so on the
+            // page in its own words.
+            Action::Toggle(Switch::Cellular) => {
+                let on = !self.state.cellular.as_ref().is_some_and(|c| c.enabled);
+                return vec![self.cellular_asked(on)];
+            }
             // The zone the system's gave the clock stays as the one chosen,
             // where it is one the pages list.
             Action::Toggle(Switch::SystemTimeZone) => {
@@ -82,7 +90,7 @@ impl App {
                     Switch::ShowPassword => &mut self.state.show_password,
                     Switch::KeepBackups => &mut self.state.keep_backups,
                     Switch::KeepSystems => &mut self.state.keep_systems,
-                    Switch::Wlan | Switch::SystemTimeZone => unreachable!("the switch is turned above"),
+                    Switch::Wlan | Switch::Cellular | Switch::SystemTimeZone => unreachable!("the switch is turned above"),
                 };
                 *on = !*on;
                 let now_on = *on;
@@ -401,8 +409,8 @@ impl App {
                 let Some(module) = info.modules.get(index) else { return Vec::new() };
                 return vec![Effect::MagiskRemove(module.id.clone())];
             }
-            // Asking takes a network, which the WLAN page joins — as the
-            // system update's own check does.
+            // Asking takes a network, which the WLAN page or the cellular
+            // page raises — as the system update's own check does.
             Action::CheckMagisk => {
                 if !self.state.online() {
                     self.open(Screen::Wlan);
@@ -415,6 +423,14 @@ impl App {
             }
             Action::InstallMagisk(channel) => {
                 self.state.magisk_confirm = Some(MagiskConfirm::Install(channel));
+                self.state.confirm = 0.0;
+                self.refresh();
+            }
+            // The row a newer build shows leads here, and a swipe under it
+            // is what writes: a boot partition is not written by the touch
+            // that opens the control.
+            Action::UpdateMagisk => {
+                self.state.magisk_confirm = Some(MagiskConfirm::Update);
                 self.state.confirm = 0.0;
                 self.refresh();
             }
@@ -628,7 +644,30 @@ impl App {
                 self.state.adding.as_mut().expect("the protections open on the page that adds a network").choosing = false;
                 self.refresh();
             }
-            // Asking takes a network, which the WLAN page joins.
+            // The SIM's PIN is typed on a page of its own, as a network's
+            // password is.
+            Action::OpenPin => {
+                self.open(Screen::CellularPin);
+                return self.arrive_at(Screen::CellularPin);
+            }
+            // The APN is typed on a page of its own, which starts from the name
+            // a call is asked on: the one the provider reports while a call
+            // stands, and with none standing the one last applied, since the
+            // provider clears what it holds as a call is torn down and a field
+            // that opened empty under a row naming one would lose that name the
+            // moment Apply was pressed.
+            Action::OpenApn => {
+                let reported = self.state.cellular.as_ref().map(|c| c.apn.clone()).unwrap_or_default();
+                let asked = match reported.is_empty() {
+                    true => self.state.apn_set.clone(),
+                    false => reported,
+                };
+                self.state.apn = Line::from(asked);
+                self.open(Screen::CellularApn);
+                return self.arrive_at(Screen::CellularApn);
+            }
+            // Asking takes a network, which the WLAN page or the cellular
+            // page raises.
             Action::CheckUpdate => {
                 if !self.state.online() {
                     self.open(Screen::Wlan);
@@ -641,7 +680,8 @@ impl App {
                 }
             }
             // The package goes to internal storage, which the decrypt page
-            // opens, over a network the WLAN page joins.
+            // opens, over a network the WLAN page or the cellular page
+            // raises.
             Action::Download => {
                 let release = self.state.newest().expect("the download is offered for the newest system").clone();
                 if !self.state.data.storage_open() {
@@ -671,7 +711,8 @@ impl App {
                 let Have::Whole(size) = self.state.have else { unreachable!("only a whole package is offered to install") };
                 return self.install_file(Place::Storage, format!("{DOWNLOADS}/{name}"), size, now);
             }
-            // Asking takes a network, which the WLAN page joins.
+            // Asking takes a network, which the WLAN page or the cellular
+            // page raises.
             Action::CheckSkyward => {
                 if !self.state.online() {
                     self.open(Screen::Wlan);
@@ -724,6 +765,8 @@ impl App {
             Screen::Editor => return self.state.editor.as_mut().and_then(Editor::bar_field),
             Screen::Rename | Screen::NewFolder | Screen::NewFile => &mut self.state.new_name,
             Screen::WlanPassword => &mut self.state.password,
+            Screen::CellularPin => &mut self.state.pin,
+            Screen::CellularApn => &mut self.state.apn,
             Screen::WlanAdd => {
                 let a = self.state.adding.as_mut().expect("the page adds a network");
                 match a.field {
@@ -872,6 +915,29 @@ impl App {
                             return fx;
                         }
                     }
+                }
+                // A PIN the modem cannot take is turned down here; one it can
+                // goes to the provider with the request it waits on. The
+                // field is emptied before either, since a PIN is nothing the
+                // pages keep.
+                Screen::CellularPin => {
+                    let c = self.state.cellular.as_ref().expect("the PIN page shows on a phone whose SIM waits for one");
+                    let (request, id) = (c.pin_request.clone(), c.sim_id.clone());
+                    let pin = self.state.pin.take();
+                    match valid_pin(&pin) {
+                        true => {
+                            let mut fx = self.back(now);
+                            fx.push(Effect::VerifyPin { pin: Secret(pin), request, id });
+                            return fx;
+                        }
+                        false => self.say(l.pick(texts::toast::SIM_PIN), now),
+                    }
+                }
+                Screen::CellularApn => {
+                    let apn = self.state.apn.trim().to_string();
+                    let mut fx = self.back(now);
+                    fx.extend(self.apn_asked(apn, now));
+                    return fx;
                 }
                 other => unreachable!("{other:?} shows no keyboard"),
             },
@@ -1039,6 +1105,10 @@ impl App {
             Confirm::Magisk => match self.state.magisk_confirm.take() {
                 Some(MagiskConfirm::Install(channel)) => {
                     fx.push(Effect::InstallMagisk(channel));
+                    self.refresh();
+                }
+                Some(MagiskConfirm::Update) => {
+                    fx.push(Effect::UpdateMagisk);
                     self.refresh();
                 }
                 Some(MagiskConfirm::Uninstall) => {

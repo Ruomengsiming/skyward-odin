@@ -1,4 +1,4 @@
-//! The settings the pages keep from one start of the recovery to the next:
+﻿//! The settings the pages keep from one start of the recovery to the next:
 //! the Settings page's, the install page's options, what a backup takes and
 //! where it goes, and which logs are exported where. They are kept as JSON,
 //! each value as what it means, a language as its locale, a time in seconds,
@@ -61,6 +61,16 @@ pub struct Settings {
     /// The WLAN's switch is on, and the WLAN comes on again with the
     /// recovery.
     pub wlan: bool,
+    /// Mobile data's switch is on, and a data call is asked for again with
+    /// the recovery, once the provider outside it that holds the modem is up
+    /// to be asked.
+    pub cellular: bool,
+    /// The APN the user last applied, which is the name a call is asked on:
+    /// empty where they named none, which is the ordinary case, where the
+    /// modem is asked for its own default settings and the SIM decides. The
+    /// recovery writes no name here of its own, since an APN belongs to the
+    /// SIM and not to the phone.
+    pub apn: String,
     pub install: Install,
     pub backup: Backup,
     pub logs: Logs,
@@ -144,6 +154,8 @@ impl Settings {
             file_transfer: state.file_transfer,
             adb: state.adb,
             wlan: state.wlan_on,
+            cellular: state.cellular_on,
+            apn: state.apn_set.clone(),
             install: Install { check_signature: state.check_signature, keep_recovery: state.keep_recovery },
             backup: Backup {
                 parts: names(&state.backup, &PARTS),
@@ -208,6 +220,8 @@ impl Settings {
         state.file_transfer = self.file_transfer;
         state.adb = self.adb;
         state.wlan_on = self.wlan;
+        state.cellular_on = self.cellular;
+        state.apn_set = self.apn.clone();
         state.check_signature = self.install.check_signature;
         state.keep_recovery = self.install.keep_recovery;
         state.backup = picked(&self.backup.parts, &PARTS);
@@ -354,6 +368,8 @@ mod tests {
             file_transfer: false,
             adb: false,
             wlan_on: true,
+            cellular_on: true,
+            apn_set: "example".into(),
             check_signature: true,
             keep_recovery: false,
             backup: [false, true, true, true, false],
@@ -371,6 +387,7 @@ mod tests {
         assert_eq!((back.lang, back.screen_off, back.time_zone), (Lang::En, 6, zone("America/New_York")));
         assert!(!back.follow_system_zone && back.wlan_on);
         assert!(!back.adb && !back.file_transfer, "each of the port's switches off");
+        assert_eq!((back.cellular_on, back.apn_set.as_str()), (true, "example"), "mobile data's switch and the name applied");
         assert_eq!(back.system_zone, state.system_zone, "a zone of the system's that the pages do not list");
     }
 
@@ -388,6 +405,8 @@ mod tests {
         assert_eq!(json["logs"]["to"], "temporary");
         assert_eq!(json["logs"]["skipped"], serde_json::json!([]), "every log is exported at first");
         assert_eq!(json["wlan"], false, "the WLAN starts off");
+        assert_eq!(json["cellular"], false, "so does mobile data");
+        assert_eq!(json["apn"], "", "and no APN is named until one is applied, which leaves the modem's own settings to give it");
         assert_eq!(json["spoken"], "zh-Hans");
         assert!(json.get("language").is_none(), "no language is chosen until one is");
         let never = Settings::of(&State { screen_off: SCREEN_OFF.len() - 1, ..State::default() });
@@ -406,6 +425,15 @@ mod tests {
         let mut state = State::default();
         earlier.apply(&mut state);
         assert_eq!((state.logs, state.logs_to), ([true; 4], 1), "a file that names the logs taken leaves none out");
+        // A file an earlier version wrote names neither mobile data's switch
+        // nor an APN: it reads as one that leaves both as a recovery starts
+        // with them, so a phone whose settings predate them is not one whose
+        // data comes on by itself.
+        let older = Settings::read(r#"{ "dark": false, "wlan": true }"#).unwrap();
+        let mut state = State::default();
+        older.apply(&mut state);
+        assert!(state.wlan_on);
+        assert!(!state.cellular_on && state.apn_set.is_empty());
         assert!(Settings::read("dark = true").is_err(), "not JSON");
     }
 

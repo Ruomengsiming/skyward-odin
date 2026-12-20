@@ -418,6 +418,18 @@ impl App {
                 vec![Effect::CheckSkyward]
             }
             Screen::Wlan if self.state.wlan.as_ref().is_some_and(|w| w.power == Power::On) => vec![Effect::ScanWlan],
+            // The provider's status is read at once rather than at the next
+            // tick, so that the page opens on what stands now.
+            Screen::Cellular => vec![Effect::ReadCellular],
+            Screen::CellularPin => {
+                self.state.pin.clear();
+                self.state.layer = Layer::Digits;
+                Vec::new()
+            }
+            Screen::CellularApn => {
+                self.state.layer = Layer::Letters;
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }

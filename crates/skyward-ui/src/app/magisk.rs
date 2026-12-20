@@ -49,13 +49,37 @@ pub enum MagiskCheck {
     Answered(MagiskNewest),
 }
 
-/// What Magisk's channel says of the newest stable build.
+/// What the channel the installed build belongs to says of its newest one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MagiskNewest {
     pub version: String,
     pub version_code: i64,
     pub url: String,
+    /// The SHA-256 the release publishes of what [`MagiskNewest::url`]
+    /// hands out, in hex, where it publishes one: `None` is that the
+    /// download can be held against nothing, which the page says rather
+    /// than leaving it to be taken as checked.
+    pub sha256: Option<String>,
     pub newer: bool,
+    /// The build the answer was compared with, as its scripts name it,
+    /// such as 28.1 or 0972f67d-alpha.
+    pub installed: String,
+}
+
+impl MagiskNewest {
+    /// Whether the build compared is an alpha, which vvb2060 publishes as
+    /// releases of its own: the check asks that channel of an alpha and
+    /// Magisk's stable channel file of any other build.
+    pub fn alpha(&self) -> bool {
+        self.installed.contains("-alpha")
+    }
+
+    /// What is to be checked of the build before it is written, in the
+    /// page's words: whether its release publishes a checksum to hold the
+    /// download against, which is the one thing the page can promise.
+    pub fn checksum_published(&self) -> bool {
+        self.sha256.is_some()
+    }
 }
 
 impl App {
@@ -99,6 +123,14 @@ impl App {
             Err(why) => self.report(&why, now),
         }
     }
+
+    /// An update finished: say how it went, and ask the channel again the
+    /// next time the page is opened. What was installed is now the build
+    /// the answer was about, so the answer is no longer one to act on.
+    pub fn magisk_updated(&mut self, outcome: Result<String, String>, now: u64) {
+        self.state.magisk_check = MagiskCheck::Idle;
+        self.magisk_installed(outcome, now);
+    }
 }
 
 #[cfg(test)]
@@ -133,12 +165,45 @@ mod tests {
         assert!(tap(&mut app, &f, &i, Action::CheckMagisk).is_empty());
         assert_eq!(app.screen(), Screen::Wlan, "asking takes a network, which the WLAN page joins");
         app.key(Key::Back, 0);
-        app.set_wlan(connected("Skyward"));
+        app.set_wlan(connected("Skyward"), 0);
         // Checking asks the channel only once an answer is wanted.
         let fx = tap(&mut app, &f, &i, Action::CheckMagisk);
         assert_eq!(fx, vec![Effect::CheckMagisk]);
-        app.magisk_checked(Ok(MagiskNewest { version: "29.0".into(), version_code: 29000, url: "u".into(), newer: true }));
-        assert!(matches!(app.state.magisk_check, MagiskCheck::Answered(_)));
+        app.magisk_checked(Ok(MagiskNewest {
+            version: "29.0".into(),
+            version_code: 29000,
+            url: "u".into(),
+            sha256: None,
+            newer: true,
+            installed: "0972f67d-alpha".into(),
+        }));
+        let MagiskCheck::Answered(newest) = &app.state.magisk_check else { panic!("the answer is kept") };
+        assert!(newest.alpha(), "an alpha build is asked of the alpha fork's channel");
+        assert!(!newest.checksum_published(), "and this answer publishes nothing to hold a download against");
+    }
+
+    /// A newer build is a row that leads to a swipe, and the swipe is what
+    /// writes it: no other control of the page runs an update.
+    #[test]
+    fn a_newer_build_is_written_on_a_swipe() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Magisk, W, H, PPD);
+        app.magisk_read(Ok(("0972f67d-alpha".into(), 31100, vec![])));
+        app.set_wlan(connected("Skyward"), 0);
+        app.magisk_checked(Ok(MagiskNewest {
+            version: "96221b69-alpha".into(),
+            version_code: 31200,
+            url: "https://github.com/vvb2060/Magisk/releases/download/31200/app-release.apk".into(),
+            sha256: Some("2f0c5d0d8d6c9c5c4b8c1f0e3b7a6d5c4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b".into()),
+            newer: true,
+            installed: "0972f67d-alpha".into(),
+        }));
+        let MagiskCheck::Answered(newest) = &app.state.magisk_check else { panic!("the answer is kept") };
+        assert!(newest.checksum_published(), "the release publishes a SHA-256 to hold the download against");
+        assert!(tap(&mut app, &f, &i, Action::UpdateMagisk).is_empty(), "the row opens the swipe, and writes nothing");
+        assert_eq!(app.state.magisk_confirm, Some(MagiskConfirm::Update));
+        assert_eq!(app.confirmed(Confirm::Magisk, 0), vec![Effect::UpdateMagisk]);
+        assert_eq!(app.state.magisk_confirm, None, "the swipe is spent on the one write");
     }
 
     #[test]

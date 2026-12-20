@@ -15,6 +15,11 @@ NOTES.md
 TODO.md
 *.draft.md
 notes/
+tasks/
+
+# The packer runs on whatever python is there
+__pycache__/
+*.pyc
 
 # Build outputs (images and intermediate packs)
 *.img

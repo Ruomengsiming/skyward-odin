@@ -74,6 +74,20 @@ jobs:
         run: cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward-system-init --target-dir target/system-init
       - name: Build the packer
         run: cargo build --locked --release -p skyward-pack
+      # skyward-net can be built with SKYWARD_GITHUB_TOKEN set, which the
+      # binary then carries. None of the builds above set it, but a build from
+      # a cache or a later edit of this file could, and the tools artifact
+      # would publish the token. Nothing a build carries reaches GitHub unless
+      # it clears this gate; a token build stays a local build.
+      - name: Refuse a build that carries a credential
+        run: |
+          if grep -aE 'ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}' \
+              target/aarch64-linux-android/release/skyward \
+              target/system-init/aarch64-linux-android/release/system-init \
+              target/release/skyward-pack; then
+            echo "::error::a built binary carries a GitHub token; refusing to upload it"
+            exit 1
+          fi
       - name: Gather them
         run: |
           mkdir tools

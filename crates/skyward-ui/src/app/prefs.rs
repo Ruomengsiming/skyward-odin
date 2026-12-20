@@ -31,6 +31,8 @@ pub enum Switch {
     /// over.
     KeepRecovery,
     Wlan,
+    /// Ask the provider outside the recovery for a cellular data call.
+    Cellular,
     /// Show the password typed rather than a dot for each character.
     ShowPassword,
     /// Keep the time zone the installed system is set to.

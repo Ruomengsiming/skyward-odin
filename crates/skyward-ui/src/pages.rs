@@ -120,6 +120,9 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::WlanPassword => wlan_password(cx),
         Screen::WlanNetwork => wlan_network(cx),
         Screen::WlanAdd => wlan_add(cx),
+        Screen::Cellular => cellular(cx),
+        Screen::CellularPin => cellular_pin(cx),
+        Screen::CellularApn => cellular_apn(cx),
     }
 }
 
@@ -159,6 +162,7 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
         Confirm::InstallSystem => (confirm::INSTALL, false),
         Confirm::Magisk => match s.magisk_confirm {
             Some(MagiskConfirm::Uninstall) => (confirm::UNINSTALL_MAGISK, true),
+            Some(MagiskConfirm::Update) => (confirm::UPDATE_MAGISK, true),
             Some(MagiskConfirm::Install(_)) | None => (confirm::INSTALL, false),
         },
     };
@@ -296,6 +300,12 @@ pub fn home_with_active(cx: &Ctx, active: Option<Screen>) -> Frame {
     if let Some(w) = &cx.state.wlan {
         rows.push(Row::new(l.pick(texts::page::WLAN)).icon(BLUE, Icon::Wlan).trail(Trail::Value(fmt::wlan_value(l, w))));
         opens.push(Action::Open(Screen::Wlan));
+    }
+    // Mobile data stands under the WLAN, as the stock settings home keeps
+    // them, while the provider outside the recovery says how it stands.
+    if let Some(cell) = &cx.state.cellular {
+        rows.push(Row::new(l.pick(texts::page::MOBILE_DATA)).icon(BLUE, Icon::Globe).trail(Trail::Value(fmt::cellular_value(l, cell))));
+        opens.push(Action::Open(Screen::Cellular));
     }
     let starts = systems_value(cx);
     if cx.state.offers(Screen::Systems) {
@@ -3130,6 +3140,147 @@ pub fn wlan_network(cx: &Ctx) -> Frame {
     Frame::new(t, fit(c, t, leave.bottom), out, title, top)
 }
 
+/// Mobile data as the provider outside the recovery keeps it: the switch that
+/// asks it for a data call, how it says that call stands, the APN the call
+/// runs on and where that came from, the PIN a SIM waits for, and what the
+/// call was given.
+pub fn cellular(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    let title = l.pick(texts::page::MOBILE_DATA);
+    // The provider writes its status as it starts, so a page with none is one
+    // that nothing is behind.
+    let Some(cell) = s.cellular.as_ref() else {
+        widgets::footnote(&mut c, t, f, top, l.pick(texts::cellular::NOT_RUNNING));
+        return Frame::new(t, c, out, title, top);
+    };
+    // One that found nothing to work the modem with says what it looked for,
+    // and offers no switch.
+    if !cell.available {
+        widgets::footnote(&mut c, t, f, top, &texts::cellular::unavailable(l, &cell.message));
+        return Frame::new(t, c, out, title, top);
+    }
+    let switch = widgets::list(&mut c, t, f, top, &[Row::new(title).trail(Trail::Switch(cell.enabled))]);
+    out.extend(hits(&switch.rows, &[Action::Toggle(Switch::Cellular)]));
+    let mut y = widgets::footnote(&mut c, t, f, switch.bottom, l.pick(texts::cellular::NOTE));
+    // What the provider answered a command with, where it would not do it:
+    // its own words, since it is the one that holds the modem.
+    if let Some(reply) = &s.cellular_reply {
+        y = widgets::footnote(&mut c, t, f, y, reply);
+    }
+    y = widgets::section(&mut c, t, f, y, l.pick(texts::cellular::CONNECTION));
+    let standing = cell.standing(l).map_or_else(|| cell.state.clone(), str::to_string);
+    let modem = match cell.modem.as_deref() {
+        Some("ONLINE") => l.pick(texts::cellular::ONLINE),
+        Some("OFFLINE" | "OFFLINING") => l.pick(texts::cellular::OFFLINE),
+        Some(state) => state,
+        None => l.pick(texts::cellular::UNKNOWN),
+    };
+    let signal = cell.bars.map(|bars| (fmt::cell_signal_level(bars), cell.dbm.map_or_else(String::new, |dbm| format!("{dbm} dBm"))));
+    // The network that serves the call, as the SIM names it: the name this
+    // build knows for the PLMN the provider read off the network, else the
+    // name the SIM gives of itself, else the PLMN's digits, which is what the
+    // network says rather than a guess at a carrier.
+    let carrier = cell.carrier(l).map(str::to_string);
+    let attempts = cell.pin_retries.map_or_else(String::new, |left| texts::cellular::pin_retries(l, left));
+    // The APN the call runs on rather than the one that was asked for, since an
+    // empty name asks the modem for its own settings and what the SIM gives is
+    // what the call runs on. The provider clears what it resolved as a call is
+    // torn down, so with mobile data off there is nothing resolved to show: the
+    // name the user last applied is what the next call will be dialled on, and
+    // it is shown rather than "not resolved", which would deny a name the page
+    // knows. Only with neither does the row say so.
+    let apn = match cell.apn_shown(&s.apn_set) {
+        Some(apn) => apn.to_string(),
+        None => l.pick(texts::cellular::APN_UNKNOWN).to_string(),
+    };
+    let mut rows = vec![
+        Row::new(l.pick(texts::cellular::STATE)).trail(Trail::Value(&standing)),
+        Row::new(l.pick(texts::cellular::MODEM)).trail(Trail::Value(modem)),
+    ];
+    let mut opens: Vec<Option<Action>> = vec![None, None];
+    if !cell.technology.is_empty() {
+        rows.push(Row::new(l.pick(texts::cellular::TECHNOLOGY)).trail(Trail::Value(&cell.technology)));
+        opens.push(None);
+    }
+    if let Some(carrier) = &carrier {
+        rows.push(Row::new(l.pick(texts::cellular::CARRIER)).trail(Trail::Value(carrier)));
+        opens.push(None);
+    }
+    if let Some((level, dbm)) = &signal {
+        rows.push(Row::new(l.pick(texts::cellular::SIGNAL)).fan(*level).trail(Trail::Value(dbm)));
+        opens.push(None);
+    }
+    // The APN the call runs on, and where it came from under it: touching it
+    // opens the page another one is typed on.
+    let mut apn_row = Row::new(l.pick(texts::cellular::APN)).trail(Trail::Value(&apn));
+    if let Some(from) = cell.apn_from(&s.apn_set, l) {
+        apn_row = apn_row.subtitle(from);
+    }
+    rows.push(apn_row);
+    opens.push(Some(Action::OpenApn));
+    // The PIN a SIM waits for is typed on a page of its own, with the
+    // attempts it has left under its row.
+    if cell.waiting_for_pin() {
+        rows.push(Row::new(l.pick(texts::cellular::ENTER_PIN)).subtitle(&attempts).trail(Trail::Arrow));
+        opens.push(Some(Action::OpenPin));
+    }
+    let list = widgets::list(&mut c, t, f, y, &rows);
+    out.extend(list.rows.iter().zip(&opens).filter_map(|(&rect, open)| open.map(|action| Hit { rect, action })));
+    y = list.bottom;
+    // What the call was given, while it is up.
+    if let Some(link) = &cell.link {
+        y = widgets::section(&mut c, t, f, y, l.pick(texts::cellular::DETAILS));
+        let details = [
+            (l.pick(texts::cellular::ADDRESS), link.address.clone()),
+            (l.pick(texts::cellular::GATEWAY), link.gateway.clone()),
+            (l.pick(texts::cellular::DNS), link.dns.join(", ")),
+            (l.pick(texts::cellular::MTU), link.mtu.map_or_else(String::new, |mtu| mtu.to_string())),
+            (l.pick(texts::cellular::INTERFACE), link.interface.clone()),
+            (l.pick(texts::cellular::APN), link.apn.clone()),
+        ];
+        y = widgets::info_card(&mut c, t, f, y, &details);
+    }
+    Frame::new(t, fit(c, t, y), out, title, top)
+}
+
+/// The PIN a SIM waits for, typed on the screen's keyboard, with the attempts
+/// it has left under the field.
+pub fn cellular_pin(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let cell = s.cellular.as_ref().expect("the PIN page shows on a phone whose SIM waits for one");
+    let mut c = page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    let title = l.pick(texts::cellular::ENTER_PIN);
+    let y = widgets::section_first(&mut c, t, f, top, title);
+    let field = widgets::text_field(&mut c, t, f, y, &s.pin, true);
+    out.push(Hit { rect: field.text.rect, action: Action::Caret });
+    let attempts = cell.pin_retries.map_or_else(String::new, |left| texts::cellular::pin_retries(l, left));
+    widgets::footnote(&mut c, t, f, field.bottom + t.m.card_gap, &attempts);
+    keyboard_hits(&mut c, t, f, s, l.pick(texts::cellular::UNLOCK), &mut out);
+    Frame { caret: Some(field.caret), fields: vec![(Action::Caret, field.text)], ..Frame::new(t, c, out, title, top) }
+}
+
+/// The APN the data call is asked for, typed on the screen's keyboard: an
+/// empty one is the ordinary case, where the modem is asked for its own
+/// default settings and the SIM decides.
+pub fn cellular_apn(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    let title = l.pick(texts::cellular::APN);
+    let y = widgets::section_first(&mut c, t, f, top, title);
+    let field = widgets::text_field(&mut c, t, f, y, &s.apn, false);
+    out.push(Hit { rect: field.text.rect, action: Action::Caret });
+    widgets::footnote(&mut c, t, f, field.bottom + t.m.card_gap, l.pick(texts::cellular::APN_HOW));
+    keyboard_hits(&mut c, t, f, s, l.pick(texts::cellular::APN_APPLY), &mut out);
+    Frame { caret: Some(field.caret), fields: vec![(Action::Caret, field.text)], ..Frame::new(t, c, out, title, top) }
+}
+
 /// The file manager, every entry of the folder shown, folders first.
 pub fn files(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
@@ -3805,8 +3956,10 @@ pub fn magisk(cx: &Ctx) -> Frame {
         ],
     ));
     let y = actions.bottom;
-    // A one-click choice waits under a swipe, as the wipe page does.
-    let y = if s.magisk_confirm.is_some() {
+    // A one-click choice waits under a swipe, as the wipe page does. The
+    // newer build's does not: its row is further down, and its swipe goes
+    // under it (below).
+    let y = if matches!(s.magisk_confirm, Some(MagiskConfirm::Install(_) | MagiskConfirm::Uninstall)) {
         let (label, danger) = confirm_label(Confirm::Magisk, s);
         let track = widgets::confirm(&mut c, t, f, y + t.m.dp(16.0), label, danger, s.confirm);
         out.push(Hit { rect: track, action: Action::Confirm(Confirm::Magisk) });
@@ -3814,15 +3967,35 @@ pub fn magisk(cx: &Ctx) -> Frame {
     } else {
         y
     };
-    // Asking the channel for a newer build, as the Skyward page does.
+    // Asking the channel the installed build belongs to for a newer build,
+    // as the Skyward page does. A build newer than the one installed is a
+    // row that leads to the swipe below it, which is what writes it: what
+    // is written is a boot partition, which no control of a page does on
+    // the touch that opens it.
     let y = match &s.magisk_check {
         MagiskCheck::Asking => widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::update::CHECKING)).trail(Trail::None)]).bottom,
-        MagiskCheck::Answered(newest) => {
-            let (title, detail) = match newest.newer {
-                true => (texts::magisk::new_version(l, &newest.version), newest.url.clone()),
-                false => (l.pick(texts::update::UP_TO_DATE).to_string(), newest.version.clone()),
+        MagiskCheck::Answered(newest) if newest.newer => {
+            let channel = match newest.alpha() {
+                true => texts::magisk::CHANNEL_ALPHA,
+                false => texts::magisk::CHANNEL_STABLE,
             };
-            widgets::list(&mut c, t, f, y, &[Row::new(&title).icon(GREEN, Icon::Install).subtitle(&detail).trail(Trail::None)]).bottom
+            let title = texts::magisk::new_version(l, &newest.version);
+            let row = Row::new(&title).subtitle(l.pick(channel)).icon(GREEN, Icon::Install).trail(Trail::Arrow);
+            let found = widgets::list(&mut c, t, f, y, &[row]);
+            out.extend(hits(&found.rows, &[Action::UpdateMagisk]));
+            // What the page can promise of the download, and what it
+            // cannot: a release that publishes no checksum leaves nothing
+            // to hold the file against, and the page says so rather than
+            // letting it be read as checked.
+            let note = match newest.checksum_published() {
+                true => texts::magisk::UPDATE_CHECKED,
+                false => texts::magisk::UPDATE_UNCHECKED,
+            };
+            widgets::footnote(&mut c, t, f, found.bottom, l.pick(note))
+        }
+        MagiskCheck::Answered(newest) => {
+            let title = l.pick(texts::update::UP_TO_DATE).to_string();
+            widgets::list(&mut c, t, f, y, &[Row::new(&title).subtitle(&newest.version).trail(Trail::None)]).bottom
         }
         other => {
             let mut row = Row::new(l.pick(texts::magisk::CHECK));
@@ -3836,6 +4009,16 @@ pub fn magisk(cx: &Ctx) -> Frame {
                 _ => check.bottom,
             }
         }
+    };
+    // The newer build's swipe waits under its own row, where the touch that
+    // opened it is.
+    let y = if s.magisk_confirm == Some(MagiskConfirm::Update) {
+        let (label, danger) = confirm_label(Confirm::Magisk, s);
+        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(16.0), label, danger, s.confirm);
+        out.push(Hit { rect: track, action: Action::Confirm(Confirm::Magisk) });
+        track.y + track.h
+    } else {
+        y
     };
     let y = widgets::section(&mut c, t, f, y, l.pick(texts::magisk::MODULES));
     if info.modules.is_empty() {

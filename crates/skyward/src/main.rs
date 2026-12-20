@@ -25,6 +25,8 @@ mod magisk;
 #[cfg(target_os = "android")]
 mod merge;
 #[cfg(target_os = "android")]
+mod mobile;
+#[cfg(target_os = "android")]
 mod partwork;
 #[cfg(target_os = "android")]
 mod pty;
@@ -94,7 +96,8 @@ enum Cmd {
         names: Vec<String>,
     },
     /// Show the Magisk build the system carries and its modules; with a
-    /// module name, turn it on or off, or ask Magisk to remove it.
+    /// module name, turn it on or off, or ask Magisk to remove it; with
+    /// --ensure, put the runtime the ramdisk carries under /data/adb.
     Magisk {
         /// The module to change, by the name of its folder.
         #[arg(long)]
@@ -122,6 +125,11 @@ enum Cmd {
         /// to recovery still starts Skyward (the system image is erofs).
         #[arg(long)]
         uninstall: bool,
+        /// Put the Magisk runtime the ramdisk carries under /data/adb/magisk,
+        /// so a system patched by this recovery starts with no repair of its
+        /// runtime asked for; says that instead where /data is still closed.
+        #[arg(long, conflicts_with_all = ["enable", "disable", "remove", "check", "install", "install_alpha", "uninstall"])]
+        ensure: bool,
     },
     /// Bring the WLAN up, join a saved network if one is in range, and
     /// print how it stands: a check that the driver and auto-join work.
@@ -142,8 +150,10 @@ enum Cmd {
     /// dial the carrier's APN, and give the rmnet interface its address.
     #[cfg(target_os = "android")]
     Cellular {
-        /// The carrier's access point name.
-        #[arg(long, default_value = "ctnet")]
+        /// The carrier's access point name. Left empty, nothing names one: the
+        /// APN follows the SIM, and the mobile data provider resolves it from
+        /// the modem's own default settings. Given, it is dialled as it stands.
+        #[arg(long, default_value = "")]
         apn: String,
         /// The SIM's PIN, when the card asks for one.
         #[arg(long)]
@@ -151,6 +161,15 @@ enum Cmd {
         /// Just report where the modem stands with the network and stop.
         #[arg(long)]
         regstate: bool,
+        /// Just report the fields the dial is gated on and stop: the serving
+        /// system's registration, CS and PS attach states and radio, then the
+        /// packet domain's own view of itself.
+        #[arg(long)]
+        attach: bool,
+        /// Send one of the probe SETs the device tests used and stop: `usim`
+        /// (UIM 0x38), `rat` (NAS 0x33) or `plmn` (NAS 0x44).
+        #[arg(long, value_name = "STEP")]
+        probe: Option<String>,
     },
     /// Dump what the phone's programs logged, as the log page exports it.
     #[cfg(target_os = "android")]
@@ -350,13 +369,15 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Magisk { module, enable, disable, remove, check, install, install_alpha, uninstall } => {
-            magisk_cmd(module.as_deref(), enable, disable, remove, check, install, install_alpha, uninstall)
+        Cmd::Magisk { module, enable, disable, remove, check, install, install_alpha, uninstall, ensure } => {
+            magisk_cmd(module.as_deref(), enable, disable, remove, check, install, install_alpha, uninstall, ensure)
         }
         #[cfg(target_os = "android")]
         Cmd::Wlan { wait, keep, ssid } => wlan_cmd(wait, keep, ssid.as_deref()),
         #[cfg(target_os = "android")]
-        Cmd::Cellular { apn, pin, regstate } => cellular_cmd(&apn, pin.as_deref(), regstate),
+        Cmd::Cellular { apn, pin, regstate, attach, probe } => {
+            cellular_cmd(&apn, pin.as_deref(), regstate, attach, probe.as_deref())
+        }
         #[cfg(target_os = "android")]
         Cmd::Logcat => {
             let bytes = ui::logcat_dump()?;
@@ -947,6 +968,12 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     // vendor's own firmware directory, and taking it down is what shows
     // the ipa_fws files the vendor keeps there.
     if let Some(modem) = &cfg.modem {
+        // The modem's PIL bring-up may belong to another program, while the
+        // userspace its QMI framework reaches for stays the recovery's. This
+        // asks nothing of PIL, so it is safe to do without re-probing.
+        if modem.helpers {
+            start_modem_helpers();
+        }
         for device in &modem.reprobe {
             if device == "soc:qcom,ipa_fws" {
                 // A copy fails for a folder not there: /etc/firmware is made
@@ -983,7 +1010,11 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
                 // The recovery starts neither, so the modem comes ONLINE (PIL
                 // boots, QMI Readiness arrives) but its QMI services never
                 // register. Bring the userspace helpers up before the boot.
-                start_modem_helpers();
+                // With `helpers` set they were started before this loop, and
+                // each start forks the daemons anew.
+                if !modem.helpers {
+                    start_modem_helpers();
+                }
                 // The modem's PIL firmware lives on the modem partition, which
                 // mount_system_slotselect remounts at /vendor/firmware_mnt
                 // (under image/). The loader searches /etc/firmware (the same
@@ -1955,8 +1986,20 @@ fn wlan_cmd(wait_secs: u64, keep: bool, ssid: Option<&str>) -> Result<()> {
 /// Bring the cellular data call up the way the page does: find the modem,
 /// mind the SIM's PIN when the card asks for one, dial the APN, and give
 /// the rmnet interface the address the modem hands back.
+///
+/// `probe` sends one of the single QMI SETs the device tests used instead:
+/// the modem accepts each and nothing about the packet domain changes, so
+/// they are kept out of the dial and reachable only this way.
 #[cfg(target_os = "android")]
-fn cellular_cmd(apn: &str, pin: Option<&str>, regstate: bool) -> Result<()> {
+fn cellular_cmd(apn: &str, pin: Option<&str>, regstate: bool, attach: bool, probe: Option<&str>) -> Result<()> {
+    if let Some(step) = probe {
+        println!("{}", cellular::probe(step).map_err(|e| anyhow!("{e}"))?);
+        return Ok(());
+    }
+    if attach {
+        println!("{}", cellular::probe_attach().map_err(|e| anyhow!("{e}"))?);
+        return Ok(());
+    }
     if regstate {
         println!("{}", cellular::probe_registration().map_err(|e| anyhow!("{e}"))?);
         return Ok(());
@@ -1980,8 +2023,55 @@ fn modules(source: &str) -> Result<()> {
     Ok(())
 }
 
+/// The DNS servers a request may be sent through, in the order they are
+/// asked: those the WLAN's lease left, those the recovery's own dial left,
+/// and then those the provider that holds the modem reports for its call.
+///
+/// The two files come first because a live WLAN lease is the link the phone
+/// should be asking, and the provider's addresses belong to the data call:
+/// adding them after cannot displace the WLAN's, and where the WLAN left none
+/// they are what is asked. Each server is listed once, since the net layer
+/// asks them in turn and the same one twice only costs another wait.
+///
+/// An empty list means the phone has no resolver at all: nothing to ask, and
+/// no call or lease that could have given one. The caller says so rather than
+/// let the request fail as though a server that was asked had not answered.
+fn network_servers() -> Vec<std::net::Ipv4Addr> {
+    let mut servers: Vec<std::net::Ipv4Addr> = Vec::new();
+    for name in ["wlan-dns", "cellular-dns"] {
+        let Ok(text) = std::fs::read_to_string(std::path::Path::new(skyward_sys::RUN).join(name)) else { continue };
+        for line in text.lines() {
+            if let Ok(ip) = line.trim().parse::<std::net::Ipv4Addr>()
+                && !servers.contains(&ip)
+            {
+                servers.push(ip);
+            }
+        }
+    }
+    for ip in provider_servers() {
+        if !servers.contains(&ip) {
+            servers.push(ip);
+        }
+    }
+    servers
+}
+
+/// The servers the provider that holds the modem reports for the call it
+/// keeps up. Only the Android build has that provider, and a build for the
+/// host has no modem for one to hold.
+#[cfg(target_os = "android")]
+fn provider_servers() -> Vec<std::net::Ipv4Addr> {
+    mobile::dns()
+}
+
+#[cfg(not(target_os = "android"))]
+fn provider_servers() -> Vec<std::net::Ipv4Addr> {
+    Vec::new()
+}
+
 /// Show Magisk's build and modules, change one module, ask its channel
-/// whether a newer build exists, or patch the system slot's boot in place.
+/// whether a newer build exists, patch the system slot's boot in place, or
+/// put the runtime the ramdisk carries under /data/adb/magisk.
 fn magisk_cmd(
     module: Option<&str>,
     enable: bool,
@@ -1991,8 +2081,14 @@ fn magisk_cmd(
     install: bool,
     install_alpha: bool,
     uninstall: bool,
+    ensure: bool,
 ) -> Result<()> {
     use skyward_net::http::Servers;
+    if ensure {
+        let note = magisk::ensure_environment(magisk::installed_channel())?;
+        println!("{note}");
+        return Ok(());
+    }
     if uninstall {
         let note = magisk::uninstall_one_click()?;
         println!("{note}");
@@ -2037,18 +2133,13 @@ fn magisk_cmd(
     }
     if check {
         let running = magisk::installed().map(|i| i.version_code).unwrap_or(0);
-        // The DNS the network gave, left by the process that joined it:
-        // this process has no lease of its own.
-        let mut servers: Vec<std::net::Ipv4Addr> = Vec::new();
-        if let Ok(text) = std::fs::read_to_string(std::path::Path::new(skyward_sys::RUN).join("wlan-dns")) {
-            for line in text.lines() {
-                if let Ok(ip) = line.trim().parse() {
-                    servers.push(ip);
-                }
-            }
-        }
+        // The DNS the network gave, left by the process that joined it: this
+        // process has no lease of its own. The WLAN's own servers, then the
+        // call's, from the files each link keeps and from the provider that
+        // holds the modem, which writes no file of its own for them.
+        let servers = network_servers();
         if servers.is_empty() {
-            println!("no network: join Wi-Fi on the Wi-Fi page first, then check again");
+            println!("no DNS server to ask: join Wi-Fi or turn mobile data on first, then check again");
             return Ok(());
         }
         let dns: Servers = Default::default();

@@ -172,16 +172,28 @@ ready_hardware_service = "android.hardware.gatekeeper@1.0::IGatekeeper/default"
 # with libnl and its own interface library from the vendor partition.
 # Whether a network joined reaches the internet is asked of the page
 # Xiaomi's Chinese system asks.
-# The modem and IPA firmware subsystems: the bootloader loads them when
-# the system boots but not when the recovery does, so their PIL firmware
-# requests fail before the firmware is mounted. The recovery re-probes
-# them once it is mounted, so PIL asks again and ueventd answers.
+# The firmware subsystems the bootloader loads when the system boots but
+# not when the recovery does, so their PIL firmware requests fail before
+# the firmware is mounted; the recovery re-probes them once it is mounted,
+# so PIL asks again and ueventd answers.
+#
+# Only the IPA firmware subsystem is re-probed, and it must be up BEFORE
+# the modem: with IPA down the modem self-crashes about seven seconds after
+# it goes online (kernel: enl2_dl fault), while with IPA online it runs
+# indefinitely with no crashes. The modem itself is not here on purpose: it
+# is owned by the external provider program that a program below starts,
+# and that provider refuses to take over a modem someone else started.
 [modem]
-reprobe = ["4080000.qcom,mss", "soc:qcom,ipa_fws"]
-# Bring the cellular data call up at boot, once the modem and IPA are
-# online, as the system's RIL would. The result is logged; the recovery
-# carries on either way. Leave unset for no dial.
-auto_dial = "ctnet"
+reprobe = ["soc:qcom,ipa_fws"]
+# Start the vendor rmt_storage and tftp_server. They are the recovery's
+# share of the modem's userspace, and without them the modem cannot reach
+# its EFS and its QMI services never register.
+helpers = true
+# No auto_dial: the external provider dials the data call, not the
+# recovery. The key is left out entirely rather than set to "": an empty
+# string deserialises to Some("") and main.rs:1070 still dials, waiting out
+# the modem for 25 seconds before it fails and holding up every service
+# after it (services::start comes next).
 
 [wlan]
 pre_modules = ["cnss2"]
@@ -206,6 +218,31 @@ supplicant = "/vendor/bin/hw/wpa_supplicant"
 libraries = ["/vendor/lib64", "/system/lib64"]
 service = "android.hardware.wifi.supplicant.ISupplicant/default"
 probe = "http://connect.rom.miui.com/generate_204"
+# Bring the WLAN up by itself at every start, on its own thread and behind
+# the pages, and join a network whose password is kept: on unless this says
+# otherwise. `false` leaves the WLAN to the switch on its page, which is off
+# until someone turns it on.
+auto = true
+# Keep the password given for a network on its page, so that joining it again
+# asks for nothing and the WLAN comes up on it by itself at the next start: on
+# unless this says otherwise. What is kept stands in two places, since the two
+# are not readable at the same time: /data/misc/wifi/skyward/wifi, beside the
+# networks MIUI keeps and with the same mode and owner it keeps them with
+# (0600, owned by wifi), once the data partition is unlocked; and
+# skyward-wifi on persist, which is mounted before the data partition can be
+# read. The second is what makes a start
+# whose data is still encrypted join a network with no lock screen password
+# given, and it is the price of that: a password in the clear on a partition
+# erasing the user's data leaves alone. `false` writes none and takes away
+# the ones an earlier start kept.
+remember = true
+# Join this network first when it is in range and a password is kept for it,
+# instead of the strongest network whose password is kept. Name yours.
+# prefer = "MyWiFi"
+# Networks to join with no page used, so that the recovery comes up on one
+# the first time. The password stands here, and so in the image the
+# configuration is packed into. A network given no password takes none.
+# networks = [{ ssid = "MyWiFi", password = "a-password-8-to-63" }]
 
 # The update server the stock updater of the Chinese system asks.
 [update]
@@ -264,3 +301,18 @@ libraries = ["/mnt/system/system/lib64", "/system/lib64", "/vendor/lib64"]
 user = "root"
 groups = ["root"]
 ready_hardware_service = "android.hardware.boot@1.1::IBootControl/default"
+
+# AERA's mobile data provider, which owns the modem: nothing above brings
+# it up, so the provider's own bring-up is the only one. Its daemon reads
+# ro.aera.boot as it starts and returns at once unless that reads 1, so the
+# launcher sets it through init's property service and then becomes the
+# daemon. Written last so that it starts after every program above and the
+# waits for their readiness, by which time the property service has been
+# taking Skyward's writes for the whole boot (ctl.start and logd.ready,
+# before any of these programs starts). ready_property cannot order it:
+# that names a property the program sets once it is ready, not one it waits
+# for.
+[[service]]
+path = "/system/bin/aera-cellular-launch.sh"
+user = "root"
+groups = ["root"]

@@ -535,6 +535,78 @@ not_found = "Network not found"
 failed = "Couldn't connect"
 no_address = "Couldn't get an IP address"
 
+# The networks Skyward knows by the PLMN the modem reads off the serving network,
+# the operator's MCC and MNC: the mobile data page names the carrier by it, and an
+# APN fallback for a network the modem does not name would read the same table. A
+# network this does not name is shown by the PLMN's own digits, so nothing here
+# says "unknown carrier".
+[carrier]
+china_telecom = "China Telecom"
+china_mobile = "China Mobile"
+china_unicom = "China Unicom"
+
+# Mobile data, which a provider outside the recovery keeps up: the switch that
+# asks it for a data call, the SIM's PIN, and what the call was given. What the
+# provider says of itself is shown in its own words, so nothing here says of a
+# phase that this build does not know.
+[cellular]
+# Under the switch.
+note = "Turning this off ends the data call. The modem itself stays on."
+connection = "Connection"
+state = "Status"
+modem = "Modem"
+online = "Online"
+offline = "Off"
+unknown = "Unknown"
+technology = "Network"
+carrier = "Carrier"
+signal = "Signal"
+# The row that opens the page the PIN is typed on, and that page's title.
+enter_pin = "Enter SIM PIN"
+pin_retries = "PIN attempts left: {n}"
+# The keyboard's key that sends the PIN.
+unlock = "Unlock"
+details = "Details"
+address = "IP address"
+gateway = "Gateway"
+dns = "DNS"
+mtu = "MTU"
+interface = "Interface"
+apn = "APN"
+# Under the APN's row and on its page: what the call resolved and where that
+# came from. An empty APN is the ordinary case here, where the modem is asked
+# for its own default settings and the SIM decides, so nothing in this build
+# names a carrier's APN itself.
+apn_unknown = "Not resolved yet"
+apn_from_modem = "Supplied by the modem's default settings"
+apn_from_profile = "From the SIM's own profile"
+apn_from_user = "Named by you"
+# On the page the APN is typed on: what leaving it empty does, and the key
+# that sends it.
+apn_how = "Leave this empty to use the APN the modem's own settings give, which is what the SIM decides. Changing it ends the data call and dials it again, where mobile data is on; with mobile data off it is kept for the next call."
+apn_apply = "Apply"
+# Shown in place of the provider's answer when the call it held did not end, so
+# there was nothing to change the APN on.
+apn_timeout = "The data call didn't end within {n} seconds, so the APN wasn't changed."
+# Shown as a message when a name is applied with mobile data off, where it is
+# kept for the next call rather than opening one behind the switch left off.
+apn_kept_off = "Saved. Mobile data is off, so it will be dialled on when you turn mobile data on."
+# How the connection stands, in the provider's phases.
+off = "Off"
+starting = "Connecting"
+connected = "Connected"
+stopping = "Disconnecting"
+waiting = "Waiting to retry"
+initializing = "Preparing SIM"
+verifying_pin = "Checking SIM PIN"
+pin_required = "SIM PIN required"
+puk_required = "SIM PUK required"
+blocked = "SIM blocked"
+absent = "No SIM"
+failed = "Stopped with an error"
+not_running = "The mobile data provider isn't running."
+unavailable = "Mobile data isn't available on this phone: {why}"
+
 # Why the update server gave no answer.
 [update.unanswered]
 login = "Couldn't check for updates. The Wi-Fi network joined needs a sign-in in a browser before it reaches the internet, and Skyward has no browser to sign in with. Use a network that needs no sign-in instead, such as a phone's hotspot."
@@ -577,8 +649,8 @@ new_version_named = "New version {version}"
 up_to_date = "Up to date"
 current_version = "Current version"
 online = "Online update"
-# What downloading or checking for updates needs first.
-wlan_first = "Connect to Wi-Fi first"
+# What downloading or checking for updates needs first: either link serves.
+wlan_first = "Connect to Wi-Fi or mobile data first"
 checking = "Checking for updates"
 check = "Check for updates"
 none_known = "The server knows of no system update for this phone."
@@ -655,6 +727,13 @@ one_click = "One-click install (stable)"
 one_click_alpha = "One-click install (alpha)"
 uninstall = "Uninstall Magisk"
 new_version = "Newer Magisk {version} is available"
+channel_alpha = "alpha channel (vvb2060)"
+channel_stable = "stable channel"
+update_checked = "The release publishes a SHA-256, which the download is held against before anything is written. The slot the phone is not running from is patched, and a reboot starts it."
+update_unchecked = "The release publishes no checksum, so the download cannot be verified against it: its own SHA-256 is shown when it is done. The slot the phone is not running from is patched, and a reboot starts it."
+bundled_in_image = "Magisk {installed} comes bundled in the image"
+bundled_in_image_alpha = "Update it by rebuilding the image and flashing it. This check asks topjohnwu's stable channel only, which does not cover an alpha build."
+bundled_in_image_note = "Update it by rebuilding the image and flashing it."
 
 [screenshot]
 saved = "Screenshot saved to the gallery"
@@ -685,12 +764,14 @@ fix = "Slide to fix"
 switch_and_reboot = "Slide to switch and reboot"
 remove = "Slide to remove"
 uninstall_magisk = "Slide to uninstall Magisk"
+update_magisk = "Slide to update Magisk"
 
 # What pages are called, both on the rows that open them and in their own
 # titles.
 [page]
 home = "Home"
 wlan = "Wi-Fi"
+mobile_data = "Mobile data"
 decrypt = "Decrypt"
 advanced = "Advanced"
 settings = "Settings"
@@ -1115,6 +1196,7 @@ in_specs = "Settings > About phone > All specs"
 # names every language borrows, such as adb and ota, are given here alone.
 [search.keys]
 wlan = "wifi wlan"
+mobile_data = "mobile data cellular lte 4g 5g sim"
 dual_boot = "dualboot multiboot linux"
 install = "install"
 from_storage = "sdcard zip"
@@ -1693,6 +1775,7 @@ enter_network_name = "Enter the network's name"
 network_name_long = "A network's name can't be over {max} characters"
 enter_password = "Enter a password"
 password_length = "Enter a password of 8 to 63 characters"
+sim_pin = "Enter the SIM PIN, four to eight digits"
 
 # Why going back does nothing while work is under way.
 [toast.back]

@@ -198,12 +198,12 @@ fn forms_of(tag: &str) -> BTreeSet<String> {
 
 /// Hold a language's file to the reference's: the same messages, each of
 /// the same kind and naming the same values, and a text that differs by
-/// number written in just the forms the language's numbers take.
+/// number written in just the forms the language's numbers take. A text a
+/// language has not written yet is read from the reference, in English, so
+/// a new text need not wait on every translation.
 fn check(language: &Language, catalog: &Catalog, reference: &Catalog) {
     let tag = language.tag;
     let name = |path: &Vec<String>| path.join(".");
-    let missing: Vec<String> = reference.messages.keys().filter(|k| !catalog.messages.contains_key(*k)).map(name).collect();
-    assert!(missing.is_empty(), "{tag}.toml lacks what {REFERENCE}.toml has: {}", missing.join(", "));
     let extra: Vec<String> = catalog.messages.keys().filter(|k| !reference.messages.contains_key(*k)).map(name).collect();
     assert!(extra.is_empty(), "{tag}.toml has what {REFERENCE}.toml lacks: {}", extra.join(", "));
     let forms = forms_of(tag);
@@ -273,9 +273,11 @@ struct Module {
 impl Module {
     fn tokens(&self) -> TokenStream {
         let messages = &self.messages;
+        // A text kept for a screen yet to be written is data the pages read,
+        // not code left behind: a table of them is not held to the lint.
         let modules = self.modules.iter().map(|(name, module)| {
             let (name, inner) = (format_ident!("{name}"), module.tokens());
-            quote! { pub mod #name { #inner } }
+            quote! { #[allow(dead_code)] pub mod #name { #inner } }
         });
         quote! { #(#messages)* #(#modules)* }
     }
@@ -291,7 +293,7 @@ fn texts(catalogs: &[Catalog], reference: &Catalog) -> TokenStream {
         let (key, tables) = path.split_last().unwrap();
         let module = tables.iter().fold(&mut root, |module, table| module.modules.entry(table.clone()).or_default());
         let at = path.join(".");
-        let each: Vec<&Message> = catalogs.iter().map(|c| &c.messages[path]).collect();
+        let each: Vec<&Message> = catalogs.iter().map(|c| c.messages.get(path).unwrap_or(theirs)).collect();
         module.messages.push(match theirs {
             Message::Flag(_) => {
                 let name = format_ident!("{}", key.to_uppercase());

@@ -95,13 +95,15 @@ pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
 /// Ask GitHub for Skyward's newest release, and its zip for the phone
 /// `codename` names, as the build of version `running`.
 pub fn ask(agent: &ureq::Agent, codename: &str, running: &str) -> Result<Newest> {
-    let mut response = agent
+    let mut request = agent
         .get(LATEST)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", API_VERSION)
-        .header("User-Agent", format!("Skyward/{running}"))
-        .call()
-        .with_context(|| format!("ask {LATEST}"))?;
+        .header("User-Agent", format!("Skyward/{running}"));
+    if let Some(token) = crate::http::token() {
+        request = request.header("Authorization", format!("Bearer {token}"));
+    }
+    let mut response = request.call().with_context(|| format!("ask {LATEST}"))?;
     let status = response.status();
     let body = response.body_mut().read_to_string().with_context(|| format!("read the answer of {LATEST}"))?;
     if !status.is_success() {
@@ -114,16 +116,15 @@ pub fn ask(agent: &ureq::Agent, codename: &str, running: &str) -> Result<Newest>
 /// the build of version `running` that asks for it on: a short-lived
 /// address of the file itself, away from github.com.
 pub fn locate(agent: &ureq::Agent, url: &str, running: &str) -> Result<String> {
-    let mut response = agent
+    let mut request = agent
         .get(url)
         .header("Accept", "application/octet-stream")
         .header("X-GitHub-Api-Version", API_VERSION)
-        .header("User-Agent", format!("Skyward/{running}"))
-        .config()
-        .max_redirects(0)
-        .build()
-        .call()
-        .with_context(|| format!("ask {url}"))?;
+        .header("User-Agent", format!("Skyward/{running}"));
+    if let Some(token) = crate::http::token() {
+        request = request.header("Authorization", format!("Bearer {token}"));
+    }
+    let mut response = request.config().max_redirects(0).build().call().with_context(|| format!("ask {url}"))?;
     let status = response.status();
     if status.is_redirection() {
         let location = response.headers().get(ureq::http::header::LOCATION).with_context(|| format!("GitHub answered {status}, and names no address"))?;
@@ -135,8 +136,9 @@ pub fn locate(agent: &ureq::Agent, url: &str, running: &str) -> Result<String> {
 }
 
 /// Why GitHub turned a question down, as it says, as when too many questions
-/// came from the address that asked.
-fn refusal(status: ureq::http::StatusCode, body: &str) -> String {
+/// came from the address that asked. Magisk's alpha channel is asked of the
+/// same API, and says its refusals the same way.
+pub(crate) fn refusal(status: ureq::http::StatusCode, body: &str) -> String {
     match serde_json::from_str::<Message>(body) {
         Ok(m) => format!("GitHub answered {status}: {}", m.message),
         Err(_) => format!("GitHub answered {status}"),
@@ -211,6 +213,19 @@ mod tests {
         assert_eq!(locate(&agent, &url, "0.1.2").unwrap_err().to_string(), "GitHub answered 403 Forbidden: API rate limit exceeded for 203.0.113.7");
         let (url, _) = server("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nPK".into());
         assert!(locate(&agent, &url, "0.1.2").is_err(), "the file itself, with no address to download it from again");
+    }
+
+    #[test]
+    fn a_question_carries_the_token_the_build_was_made_with() {
+        let agent = crate::http::agent(Default::default());
+        let sent_on = "HTTP/1.1 302 Found\r\nLocation: https://release-assets.githubusercontent.com/a?sig=1\r\nContent-Length: 0\r\n\r\n";
+        let (url, held) = server(sent_on.into());
+        locate(&agent, &url, "0.1.2").unwrap();
+        let request = held.join().unwrap().to_lowercase();
+        match crate::http::token() {
+            Some(token) => assert!(request.contains(&format!("authorization: bearer {}\r\n", token.to_lowercase())), "asked as the account the build was made for: {request}"),
+            None => assert!(!request.contains("authorization:"), "a build that carries no token asks the way it always did: {request}"),
+        }
     }
 
     #[test]

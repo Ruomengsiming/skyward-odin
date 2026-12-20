@@ -153,6 +153,54 @@ pub struct Wlan {
     /// The page the stock system asks over plain HTTP to tell whether a
     /// network reaches the internet, which answers 204 with nothing.
     pub probe: String,
+    /// Whether the recovery brings the WLAN up by itself at every start, on
+    /// a thread of its own and behind the pages, rather than only where its
+    /// switch was left on at the start before: on where the configuration
+    /// says nothing. `false` leaves it to the switch the pages keep, which
+    /// is off until someone turns it on.
+    #[serde(default = "default_true")]
+    pub auto: bool,
+    /// The network to join ahead of the others, by name, once it is in range
+    /// with a password kept for it: the one the phone is to be on. Without
+    /// it the strongest network whose password is kept is joined.
+    #[serde(default)]
+    pub prefer: Option<String>,
+    /// Networks with the password to join them with, joined by themselves
+    /// with no page used, as if they had been joined there. This is how a
+    /// recovery comes up on a network nothing has joined yet. The passwords
+    /// stand in the configuration, and so in the image it is packed into.
+    #[serde(default)]
+    pub networks: Vec<Preset>,
+    /// Whether a password given for a network on its page is kept, so that
+    /// joining it again does not ask for it again, and so that the WLAN
+    /// comes up on it by itself at the next start. On where the
+    /// configuration says nothing.
+    ///
+    /// What is kept stands in two places, because the two are not readable at
+    /// the same time: on the data partition beside the networks the phone's
+    /// own system keeps, with the 0600 mode and the `wifi` owner that
+    /// system's own `WifiConfigStore` keeps its networks with, and only once
+    /// that partition is unlocked; and
+    /// on persist, which is mounted before the data partition can be read, so
+    /// that a recovery whose data is still locked comes up on a network with
+    /// no page touched and no lock screen password given. The price of the
+    /// second place is that the password stands in the clear on a partition
+    /// that is not encrypted: it outlives a reboot and erasing the user's
+    /// data, and whoever takes the phone apart reads it. `false` is the way
+    /// out of that price: no password is written, and the ones an earlier
+    /// start kept are taken away from both places as this one comes up.
+    #[serde(default = "default_true")]
+    pub remember: bool,
+}
+
+/// A network the configuration gives the password to join it with.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Preset {
+    /// Its name, as the access point sends it.
+    pub ssid: String,
+    /// The password, of 8 to 63 characters, or empty for a network that
+    /// takes none.
+    pub password: String,
 }
 
 /// The phone's modem and IPA subsystems, which the bootloader loads when
@@ -171,6 +219,12 @@ pub struct Modem {
     /// is written to the kernel log; a failure does not stop the recovery.
     #[serde(default)]
     pub auto_dial: Option<String>,
+    /// When set, the recovery still prepares the userspace the modem's QMI
+    /// framework reaches for — persist mounted and bound, rmt_storage and
+    /// tftp_server running — without asking PIL for the modem itself, for a
+    /// boot whose modem bring-up another program owns.
+    #[serde(default)]
+    pub helpers: bool,
 }
 
 /// A value written to a file, such as a switch in sysfs.
@@ -694,6 +748,22 @@ impl DeviceConfig {
                     None => ensure!(from_the_top(path), "[wlan] firmware: {} is not an absolute path", file.path),
                 }
             }
+            for network in &wlan.networks {
+                let name = network.ssid.as_bytes();
+                ensure!(
+                    !name.is_empty() && name.len() <= 32,
+                    "[wlan] networks: {:?} is not a network's name, of 1 to 32 bytes",
+                    network.ssid
+                );
+                ensure!(
+                    network.password.is_empty() || (8..=63).contains(&network.password.len()),
+                    "[wlan] networks: {} is not joined with a password of 8 to 63 characters",
+                    network.ssid
+                );
+            }
+            if let Some(prefer) = &wlan.prefer {
+                ensure!(!prefer.is_empty() && prefer.len() <= 32, "[wlan] prefer: {prefer:?} is not a network's name, of 1 to 32 bytes");
+            }
         }
         Ok(cfg)
     }
@@ -1096,5 +1166,31 @@ mod tests {
         assert!(!report.uses(Path::new("/vendor")));
         let nezha = DeviceConfig::parse(include_str!("../../../devices/nezha.toml")).unwrap();
         assert!(nezha.services[0].uses(Path::new("/vendor")), "its shell and its libraries are the vendor partition's");
+    }
+
+    #[test]
+    fn a_wlan_comes_on_by_itself_and_joins_the_networks_the_configuration_names() {
+        let base = "[device]\ncodename = \"x\"\n[wlan]\nmodules = []\ninterface = \"wlan0\"\nsupplicant = \"/s\"\nservice = \"a/b\"\nprobe = \"http://p/\"\n";
+        let with = |text: &str| DeviceConfig::parse(&format!("{base}{text}")).map(|cfg| cfg.wlan.unwrap());
+        assert!(with("").unwrap().auto, "a WLAN comes on by itself at each start unless the configuration says otherwise");
+        assert!(with("").unwrap().remember, "the passwords for networks are kept unless the configuration says otherwise");
+        assert_eq!((with("").unwrap().prefer, with("").unwrap().networks), (None, Vec::new()), "it joins the strongest network whose password is kept");
+        let said = with("auto = false\nremember = false\nprefer = \"Home\"\nnetworks = [{ ssid = \"Home\", password = \"12345678\" }, { ssid = \"Cafe\", password = \"\" }]\n")
+            .expect("a WLAN left to its switch, on a network given its password");
+        assert!(!said.auto, "the switch on its page is the one that turns it on");
+        assert!(!said.remember, "with the switch off nothing is kept, so erasing the user's data takes nothing away that was written");
+        assert_eq!(said.prefer.as_deref(), Some("Home"));
+        assert_eq!((said.networks[0].ssid.as_str(), said.networks[0].password.as_str()), ("Home", "12345678"));
+        assert_eq!(said.networks[1].password, "", "a network given no password takes none");
+        assert!(with("networks = [{ ssid = \"Home\", password = \"short\" }]").is_err(), "a password WPA2 cannot take");
+        assert!(with("networks = [{ ssid = \"\", password = \"12345678\" }]").is_err(), "a network with no name");
+        assert!(with(&format!("networks = [{{ ssid = \"{}\", password = \"12345678\" }}]", "a".repeat(33))).is_err(), "a name too long");
+        assert!(with("prefer = \"\"\n").is_err(), "no name to prefer");
+        // The MIX 4's own configuration, where this build carries it.
+        let odin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../devices/odin/odin.toml");
+        if let Ok(text) = std::fs::read_to_string(&odin) {
+            let wlan = DeviceConfig::parse(&text).expect("the MIX 4's configuration reads").wlan.expect("its WLAN is described");
+            assert!(wlan.auto, "its WLAN comes on at each start");
+        }
     }
 }

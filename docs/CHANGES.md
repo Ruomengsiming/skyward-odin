@@ -116,6 +116,24 @@
 
 **真机验证状态：** QRTR 传输与 modem 节点发现在真机上已验证（node 5 的 DMS/NAS 有应答）；但 modem 子系统在 recovery 里卡在 `OFFLINING`（它由 XBL 加载，recovery 没有触发其启动的机制），UIM/WDS 尚不应答，拨号停在 WDS 一步。详见 `devices/odin/README.md`。
 
+### 2.7c 蜂窝数据交付路径与 GitHub token（2026-12-20）
+
+§2.7b 那条 QMI 拨号路径不是交付路径（modem 在 recovery 里起不来）。交付的是
+外部 provider（见 `README.md` / `FEATURES.md` / `docs/CELLULAR.md`），UI 侧新增：
+
+- `skyward-ui/src/app/cellular.rs` **（新）** —— 移动数据页：开关、状态与详情；
+  运营商名按「PLMN 查表 → `spn` → PLMN 数字」取（`carrier()`），因为 modem 的
+  `operator` 文本在本机是非法 UTF-8。
+- `skyward/src/mobile.rs` **（新）** —— provider 守护进程 socket 客户端与关→开状态机。
+- `skyward-net/src/http.rs`、`github.rs`、`magisk.rs`、`download.rs` ——
+  `SKYWARD_GITHUB_TOKEN` 编译期注入（`option_env!`），有 token 时加
+  `Authorization: Bearer`，避免共享运营商地址的匿名速率配额被花掉。token 只在
+  本地构建生效，CI 不设该变量，且 workflow 有一道「拒绝携带 token 的二进制」门禁。
+- `devices/odin/magisk-runtime/` **（新）** —— 打进 ramdisk 的 Magisk 运行时
+  （恢复模式启动后复制到 `/data/adb/magisk`）。
+- `devices/odin/pack/{build,odin_pack}.py` —— 打包入口：provider
+  （`SKYWARD_ODIN_PROVIDER`）、modem_loader、magisk 运行时与补丁。
+
 ### 2.8 其它
 
 | 位置 | 内容 |
@@ -138,7 +156,8 @@
 | `*.img` / `out/` | 构建产物 |
 | `target/` | Rust 中间文件 |
 | stock `boot.img`、系统 `libs/` | 机型 dump，体积大且有版权限制 |
-| `E:\MiMoProject\mix4-twrp\*` 调试脚本 | 一次性补丁/抓包，不参与正式打包 |
+| `mobile_data_odin/`（provider 源码与 `.apn*` 构建） | 工作区专属，独立于本仓库；`build.py`/`odin_pack.py` 以 `SKYWARD_ODIN_PROVIDER` 指向它打包 |
+| `I:\MiMo\mix4-twrp\*` 调试脚本 | 一次性补丁/抓包，不参与正式打包 |
 
 ---
 

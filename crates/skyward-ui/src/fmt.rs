@@ -1,6 +1,6 @@
 use crate::app::{
-    BackupRefusal, Data, EraseStop, FileKind, FileRow, Held, ItemEnd, MountFailure, Part, PartKind, PartStop, Place, Source, TermEnd, BACKUP_PARTS,
-    TIME_ZONES,
+    BackupRefusal, Cellular, Data, EraseStop, FileKind, FileRow, Held, ItemEnd, MountFailure, Part, PartKind, PartStop, Place, Source, TermEnd,
+    BACKUP_PARTS, TIME_ZONES,
 };
 use crate::lang::{Lang, Text};
 use crate::texts;
@@ -966,6 +966,37 @@ pub fn failure(l: Lang, f: &Failure, source: Source) -> (String, Option<String>)
     }
 }
 
+/// How many of the fan's three arcs a cellular signal of the provider's
+/// `bars` lights. The provider measures four bars and the fan has three, so
+/// the top two light it whole; its own thresholds are the provider's, and
+/// none of a WLAN signal's are read into it.
+pub fn cell_signal_level(bars: i32) -> u8 {
+    match bars {
+        b if b >= 4 => 3,
+        b if b >= 1 => b as u8,
+        _ => 0,
+    }
+}
+
+/// The carrier a PLMN names, where this build knows one: the MCC and MNC the
+/// provider reads off the serving network, as its digits (`46011`), and the
+/// network that registers with them. None for a PLMN it knows no name for,
+/// which the pages show as the digits themselves rather than as an unknown
+/// carrier, since the digits are what the network actually says.
+///
+/// This is the one table of network names: the mobile data page reads it now,
+/// and an APN fallback for a SIM the modem does not name the network of would
+/// read the same one.
+pub fn carrier(l: Lang, plmn: &str) -> Option<&'static str> {
+    let name = match plmn {
+        "46011" => texts::carrier::CHINA_TELECOM,
+        "46000" | "46002" | "46007" | "46008" => texts::carrier::CHINA_MOBILE,
+        "46001" | "46006" | "46009" => texts::carrier::CHINA_UNICOM,
+        _ => return None,
+    };
+    Some(l.pick(name))
+}
+
 /// How many of a WLAN fan's three arcs a signal of `dbm` lights.
 pub fn signal_level(dbm: i32) -> u8 {
     match dbm {
@@ -990,6 +1021,27 @@ pub fn speed(bytes: u64) -> (String, &'static str) {
         format!("{v:.0}")
     };
     (figures, unit)
+}
+
+/// What the home page says beside its mobile data entry, as the stock
+/// settings page does. A phase this build does not know says nothing rather
+/// than something the provider did not: the page itself shows its words.
+pub fn cellular_value(l: Lang, c: &Cellular) -> &'static str {
+    use texts::cellular as said;
+    match c.state.as_str() {
+        "pin_required" => l.pick(said::PIN_REQUIRED),
+        "error" => l.pick(said::FAILED),
+        _ if c.connected => l.pick(said::CONNECTED),
+        _ if c.enabled => l.pick(said::STARTING),
+        _ => l.pick(said::OFF),
+    }
+}
+
+/// The data call was still up when the wait for it to end ran out, so the APN
+/// typed was never asked for: the provider turns down a change of APN while a
+/// call is up, and a call that will not end cannot be changed from here.
+pub fn apn_timeout(l: Lang, secs: u64) -> String {
+    texts::cellular::apn_timeout(l, secs)
 }
 
 /// A signal's strength in words, as the stock network details say it.
