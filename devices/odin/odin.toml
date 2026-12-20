@@ -248,6 +248,16 @@ remember = true
 [update]
 server = "https://update.miui.com/updates/miotaV3.php"
 
+# The stock build the recovery is made on: the Chinese system's OS1.0.8.0,
+# whose full update package on the phone maker's own download server holds
+# the boot partition the recovery is built on top of. This phone has no
+# recovery partition of its own: its recovery lives in its boot, which is
+# what the package's `recovery` field is the sum of.
+[stock]
+version = "OS1.0.8.0.UKMCNXM"
+package = "https://cdnorg.d.miui.com/OS1.0.8.0.UKMCNXM/miui_ODIN_OS1.0.8.0.UKMCNXM_68477e189f_14.0.zip"
+recovery = "8479de167a1586ee4bcf737b89187aaa7de01cc1244183cac3bcb504bc8dd2da"
+
 # The baseband's settings, with the phone's own identity, and the sensors'
 # calibration. And what of the data partition a backup leaves out because
 # the secure world keeps it in step with itself: its own storage, its apps'

@@ -115,10 +115,13 @@ jobs:
           DEVICE: ${{ inputs.device }}
         run: |
           if [ -n "$DEVICE" ]; then
-            test -f "devices/$DEVICE.toml"
+            test -f "devices/$DEVICE.toml" -o -f "devices/$DEVICE/$DEVICE.toml"
             echo "devices=$(jq -nc --arg device "$DEVICE" '[$device]')" >> "$GITHUB_OUTPUT"
           else
-            echo "devices=$(basename -s .toml devices/*.toml | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+            # odin keeps its configuration in its own folder, beside the packer
+            # that builds it, which the loop over devices/ does not reach.
+            devices=$( { basename -s .toml devices/*.toml; echo odin; } | sort -u | jq -R . | jq -sc . )
+            echo "devices=$devices" >> "$GITHUB_OUTPUT"
           fi
 
   recovery:
@@ -137,10 +140,35 @@ jobs:
           path: tools
       - name: Make the tools runnable
         run: chmod +x tools/skyward tools/skyward-pack
+      # odin keeps no recovery partition of its own: its recovery is its boot,
+      # which its own build script takes out of the [stock] package and packs,
+      # with the tools where a local build keeps them. The aarch64 magiskboot
+      # it patches with runs under the static qemu the runner installs.
+      - name: Pack odin
+        id: odin
+        if: matrix.device == 'odin'
+        run: |
+          sudo apt-get install -y qemu-user-static
+          qemu=$(command -v qemu-aarch64-static)
+          test -x "$qemu"
+          mkdir -p target/aarch64-linux-android/release target/system-init/aarch64-linux-android/release
+          cp tools/skyward target/aarch64-linux-android/release/skyward
+          cp tools/system-init target/system-init/aarch64-linux-android/release/system-init
+          chmod +x target/aarch64-linux-android/release/skyward \
+                    target/system-init/aarch64-linux-android/release/system-init
+          version=$(tools/skyward-pack stock --config devices/odin/odin.toml | sed -n 's/^version=//p')
+          if [ "$GITHUB_REF_TYPE" = tag ]; then tag="$GITHUB_REF_NAME"; else tag="${GITHUB_SHA::7}"; fi
+          name="skyward-$tag-odin-$version"
+          mkdir -p out
+          SKYWARD_ODIN_OUT="$PWD/out/$name.img" SKYWARD_ODIN_QEMU="$qemu" \
+            python3 devices/odin/pack/build.py
+          echo "name=$name" >> "$GITHUB_OUTPUT"
       - name: Read the stock build the recovery is made on
+        if: matrix.device != 'odin'
         id: stock
         run: tools/skyward-pack stock --config "devices/${{ matrix.device }}.toml" >> "$GITHUB_OUTPUT"
       - name: Restore the stock recovery
+        if: matrix.device != 'odin'
         id: cache
         uses: actions/cache@v6
         with:
@@ -149,13 +177,15 @@ jobs:
       # Only what the recovery partition takes is read of the package,
       # which is several gigabytes in all.
       - name: Take the recovery partition out of the stock package
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: matrix.device != 'odin' && steps.cache.outputs.cache-hit != 'true'
         run: tools/skyward-pack stock --config "devices/${{ matrix.device }}.toml" --out stock/recovery.img
       - name: Check the stock recovery
+        if: matrix.device != 'odin'
         env:
           RECOVERY: ${{ steps.stock.outputs.recovery }}
         run: echo "$RECOVERY  stock/recovery.img" | sha256sum --check
       - name: Pack the recovery
+        if: matrix.device != 'odin'
         id: pack
         env:
           DEVICE: ${{ matrix.device }}
@@ -173,12 +203,12 @@ jobs:
       - name: Zip the image
         working-directory: out
         env:
-          NAME: ${{ steps.pack.outputs.name }}
+          NAME: ${{ steps.odin.outputs.name || steps.pack.outputs.name }}
         run: zip -9 "$NAME.zip" "$NAME.img"
       # The artifact takes the zip's name.
       - uses: actions/upload-artifact@v7
         with:
-          path: out/${{ steps.pack.outputs.name }}.zip
+          path: out/${{ steps.odin.outputs.name || steps.pack.outputs.name }}.zip
           archive: false
           if-no-files-found: error
           retention-days: 7
@@ -213,7 +243,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           zips=()
-          for config in devices/*.toml; do
+          # odin's configuration is nested in its own folder, beside the
+          # packer that builds it, which the loop over devices/ does not reach.
+          for config in devices/*.toml devices/odin/odin.toml; do
             device=$(basename "$config" .toml)
             model=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["device"]["model"])' "$config")
             zip=$(ls images/skyward-"$GITHUB_REF_NAME"-"$device"-*.zip)

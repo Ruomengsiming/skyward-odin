@@ -11,11 +11,16 @@ Inputs that live in this tree:
     crates/skyward-pack/src/     task profiles, mtp.rc
     target/.../release/skyward   the recovery binary (cargo ndk …)
 
-Inputs that come from the phone itself (not in git):
-    SKYWARD_ODIN_STOCK   stock boot.img (payload dump), required
+The stock boot image: taken out of the full update package the device
+    configuration names under [stock], as the other phones' recoveries are
+    taken out of theirs, this one out of the boot partition. Given by hand
+    with SKYWARD_ODIN_STOCK, which wins.
 
 Environment:
-    SKYWARD_ODIN_STOCK         default: E:/小米MIX4刷机/payload-dumper-go_64/img/boot.img
+    SKYWARD_ODIN_STOCK         the stock boot.img to build on; unset takes it
+                               out of the [stock] package instead
+    SKYWARD_ODIN_PACKAGE       a copy of that package already on this machine,
+                               read rather than downloaded
     SKYWARD_ODIN_LIBS          default: devices/odin/libs (override to use another snapshot)
     SKYWARD_ODIN_OUT           default: <repo>/out/skyward-odin.img
     SKYWARD_ODIN_PROVIDER      the cellular provider binary to pack; none packed when unset
@@ -25,7 +30,9 @@ Environment:
 Run from anywhere:
     python devices/odin/pack/build.py
 """
+import hashlib
 import os
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -33,10 +40,7 @@ ODIN = os.path.dirname(HERE)  # devices/odin
 ROOT = os.path.dirname(os.path.dirname(ODIN))  # skyward repo root
 sys.path.insert(0, HERE)
 
-STOCK = os.environ.get(
-    "SKYWARD_ODIN_STOCK",
-    r"E:\小米MIX4刷机\payload-dumper-go_64\img\boot.img",
-)
+CONFIG = os.path.join(ODIN, "odin.toml")
 # The bundled snapshot ships with the repo; the environment variable only
 # overrides it when a build host keeps its libraries somewhere else.
 LIBS = os.environ.get("SKYWARD_ODIN_LIBS") or os.path.join(ODIN, "libs")
@@ -46,6 +50,65 @@ if not os.path.isdir(LIBS):
         LIBS = legacy
 OUT = os.environ.get("SKYWARD_ODIN_OUT", os.path.join(ROOT, "out", "skyward-odin.img"))
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
+
+
+def sha256_of(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def stock_take():
+    """The stock boot image, taken out of the package [stock] names: a build
+    host keeps no boot image of its own, so the image comes off the phone
+    maker's server as the other phones' recoveries do, this one out of the
+    boot partition. `SKYWARD_ODIN_PACKAGE` points at a copy of the package
+    already on this machine, which is read rather than downloaded.
+    """
+    with open(CONFIG, "rb") as handle:
+        import tomllib
+        stock = tomllib.load(handle).get("stock") or {}
+    partition = "boot"   # this phone's recovery is its boot
+    out = os.path.join(os.path.dirname(OUT) or ".", "stock-boot-odin.img")
+    package = os.environ.get("SKYWARD_ODIN_PACKAGE")
+    packer = None if package else next(
+        (path for path in (os.path.join(ROOT, "tools", "skyward-pack"),
+                           os.path.join(ROOT, "target", "release", "skyward-pack.exe"),
+                           os.path.join(ROOT, "target", "release", "skyward-pack"))
+         if os.path.isfile(path)), None)
+    if packer:
+        command = [packer, "stock", "--config", CONFIG, "--partition", partition,
+                   "--out", out]
+        source = stock.get("package", "(see [stock] package)")
+    else:
+        package = package or stock.get("package")
+        if not package:
+            raise SystemExit("[stock] names no package, and nothing here to take "
+                             "the stock out of: set SKYWARD_ODIN_STOCK")
+        command = [sys.executable, os.path.join(HERE, "payload.py"), package,
+                   partition, out]
+        source = package
+    print("stock : %s, taking the %s partition out of %s"
+          % (os.path.basename(out), partition, source))
+    run = subprocess.run(command)
+    if run.returncode != 0 or not os.path.isfile(out):
+        raise SystemExit("%s left no stock image" % " ".join(command))
+    expected = stock.get("recovery")
+    got = sha256_of(out)
+    if expected and got != expected:
+        raise SystemExit("the %s partition of %s has the SHA-256 %s, where [stock] "
+                         "names %s" % (partition, source, got, expected))
+    return out
+
+
+STOCK = os.environ.get("SKYWARD_ODIN_STOCK")
+if STOCK:
+    if not os.path.isfile(STOCK):
+        raise SystemExit("SKYWARD_ODIN_STOCK names %s, which is not there" % STOCK)
+else:
+    STOCK = stock_take()
 
 # The cellular provider and the module it loads are the working area's, not
 # the repo's: another build owns the provider binary, so it is named from the
@@ -63,7 +126,7 @@ ARGS = [
     "--stock", STOCK,
     "--binary", BINARY,
     "--system-init", SYSTEM_INIT,
-    "--config", os.path.join(ODIN, "odin.toml"),
+    "--config", CONFIG,
     "--font", os.path.join(ROOT, "resources", "fonts", "MiSansVF.ttf"),
     "--mono", os.path.join(ROOT, "resources", "fonts", "KirkMono-Regular.ttf"),
     "--mono-license", os.path.join(ROOT, "resources", "fonts", "KirkMono-OFL.txt"),

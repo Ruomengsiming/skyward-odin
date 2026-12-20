@@ -428,8 +428,14 @@ def magisk_patch(image, tools, recoverymode, qemu):
         command = ("cd %s && KEEPVERITY=false KEEPFORCEENCRYPT=false "
                    "PATCHVBMETAFLAG=false RECOVERYMODE=%s sh ./boot_patch.sh %s"
                    % (shell(wsl_path(copy)), recoverymode, shell(wsl_path(boot))))
-        run = subprocess.run(["wsl.exe", "-e", "bash", "-c", command],
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        # On Windows the tools run under WSL; elsewhere a shell runs them
+        # directly. Either way `wsl_path` makes the paths that shell reads.
+        if sys.platform == "win32":
+            run = subprocess.run(["wsl.exe", "-e", "bash", "-c", command],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        else:
+            run = subprocess.run(["bash", "-c", command],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         said = run.stdout.decode("utf-8", "replace").strip()
         patched = os.path.join(copy, "new-boot.img")
         if run.returncode != 0 or not os.path.isfile(patched):
