@@ -151,7 +151,7 @@ impl Cellular {
     /// while a SIM's own name is what it was written with — the same SIM in a
     /// phone that roams would name its home network, and the PLMN would name
     /// the one it is on.
-    pub fn carrier<'a>(&'a self, l: Lang) -> Option<&'a str> {
+    pub fn carrier(&self, l: Lang) -> Option<&str> {
         if let Some(name) = self.plmn.as_deref().and_then(|plmn| fmt::carrier(l, plmn)) {
             return Some(name);
         }

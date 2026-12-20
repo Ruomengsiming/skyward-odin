@@ -160,7 +160,7 @@ mod tests {
         // Something wrote stock over the recovery home: put Skyward back.
         assert_eq!(restore([SKYWARD, SKYWARD], [STOCK, STOCK], OWN, Slot::A, "boot"), [Slot::B]);
         // System OTA wiped Skyward from the recovery home only.
-        assert_eq!(restore([SKYWARD, SKYWARD], [STOCK, SKYWARD], OWN, Slot::B, "boot"), [], "recovery home is A, still Skyward");
+        assert_eq!(restore([SKYWARD, SKYWARD], [STOCK, SKYWARD], OWN, Slot::B, "boot"), [Slot::A], "recovery home is A, now stock");
         assert_eq!(restore([SKYWARD, SKYWARD], [SKYWARD, STOCK], OWN, Slot::A, "boot"), [Slot::B], "recovery home is B, now stock");
     }
 
