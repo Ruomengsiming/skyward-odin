@@ -362,7 +362,7 @@ impl Modem {
     /// or REGISTERED_ROAMING (5), or the deadline passes.
     pub fn wait_registered(&self, max: Duration) -> io::Result<String> {
         let until = Instant::now() + max;
-        let mut last = String::from("unknown");
+        let mut last;
         loop {
             last = self.registration().unwrap_or_else(|e| format!("refused: {e}"));
             if last.starts_with("REGISTERED") {
@@ -462,7 +462,7 @@ impl Modem {
         // Only what the modem sent is judged: a reply without the domain TLV
         // is not a refusal on its own.
         let domain_ok =
-            domain.as_deref().map_or(true, |v| v.len() >= 2 && v[0] == 1 && (v[1] == 2 || v[1] == 3));
+            domain.as_deref().is_none_or(|v| v.len() >= 2 && v[0] == 1 && (v[1] == 2 || v[1] == 3));
         let hex = |f: Option<&Vec<u8>>| f.map(hex::encode).unwrap_or_else(|| "none".to_string());
         Ok(Attach {
             attached: ps == Some(1) && domain_ok,
@@ -609,7 +609,7 @@ impl Modem {
             eprintln!("cellular: {e}");
         }
         iface::create_rmnet_link(name, parent)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("create {name}: {e}")))?;
+            .map_err(|e| io::Error::other(format!("create {name}: {e}")))?;
         Ok(name.to_string())
     }
 
@@ -635,7 +635,7 @@ impl Modem {
             *t == 0x10 && v.len() == 4 && u32::from_le_bytes(v[..4].try_into().expect("4 bytes")) == sub as u32
         });
         if !selected {
-            return Err(io::Error::new(io::ErrorKind::Other, "the modem did not select the requested data SIM"));
+            return Err(io::Error::other("the modem did not select the requested data SIM"));
         }
         let mut nas_content = Vec::new();
         tlv(&mut nas_content, 0x01, &[sub - 1]);
@@ -686,7 +686,7 @@ impl Modem {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no settings from the modem"));
         }
         let s = parse_settings(&body)?;
-        let any = |e: anyhow::Error| io::Error::new(io::ErrorKind::Other, e.to_string());
+        let any = |e: anyhow::Error| io::Error::other(e.to_string());
         iface::set_up(ifname, true).map_err(any)?;
 
         // The route keeps WiFi's: at rt_metric 601 (the metric plus one)
@@ -1032,7 +1032,7 @@ fn call_reason(body: &[u8]) -> String {
 fn refused(what: &str, body: &[u8]) -> io::Error {
     let code = qmi::error_code(body);
     let hex: String = body.iter().take(96).map(|b| format!("{b:02x}")).collect();
-    io::Error::new(io::ErrorKind::Other, format!("{what}: QMI_ERR_{code} body={hex}"))
+    io::Error::other(format!("{what}: QMI_ERR_{code} body={hex}"))
 }
 
 /// Bring the data call up end to end: find the modem, mind the PIN, dial,

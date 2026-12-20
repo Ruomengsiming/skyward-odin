@@ -108,7 +108,7 @@ pub fn modules() -> Result<Vec<Module>> {
             id,
         });
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     Ok(out)
 }
 
@@ -317,7 +317,7 @@ fn detect_with_magiskboot(path: &Path) -> Result<BootKind> {
     // cpio test: 0 stock-like, 1 Magisk-patched.
     let test = run(&["cpio", "ramdisk.cpio", "test"]);
     if test.status.code() == Some(1) {
-        return Ok(BootKind::Magisk(patched_channel(&work, &run)));
+        return Ok(BootKind::Magisk(patched_channel(work, &run)));
     }
     // Skyward's ramdisk holds skyward/device.toml; magiskboot's exists
     // answers 0 when the entry is there.
@@ -428,7 +428,7 @@ fn restore_stock(slot: Slot) -> Result<String> {
     let stock = unpatched(&path, work)?;
     let len = fs::metadata(&stock)?.len();
     let mut file = fs::File::open(&stock).with_context(|| format!("open {}", stock.display()))?;
-    skyward_install::image::flash(&mut file, len, &[path.clone()], &mut |_, _| {})?;
+    skyward_install::image::flash(&mut file, len, std::slice::from_ref(&path), &mut |_, _| {})?;
     // Keep a copy for the next Magisk install after both slots are Skyward.
     if let Some(parent) = Path::new(STOCK_BOOT).parent() {
         let _ = fs::create_dir_all(parent);
@@ -599,13 +599,13 @@ pub fn install_one_click(channel: Channel) -> Result<String> {
     // them. What is not done is rewriting the runtime to suit whichever
     // slot boots — that is a write at every start for ever, and root that
     // comes and goes with it.
-    if let BootKind::Magisk(Some(other)) = kind_b {
-        if other != channel {
-            let (other, now) = (other.name(), channel.name());
-            notes.push(format!(
-                "the other slot (B) carries {other} Magisk and {MAGISK} now holds {now}'s runtime: starting B asks Magisk for a repair of its runtime, so run this install with {other} to satisfy B instead"
-            ));
-        }
+    if let BootKind::Magisk(Some(other)) = kind_b
+        && other != channel
+    {
+        let (other, now) = (other.name(), channel.name());
+        notes.push(format!(
+            "the other slot (B) carries {other} Magisk and {MAGISK} now holds {now}'s runtime: starting B asks Magisk for a repair of its runtime, so run this install with {other} to satisfy B instead"
+        ));
     }
 
     // Default next boot: the system on A.
@@ -669,10 +669,7 @@ fn seed_magisk_db() -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
     let db = dir.join("magisk.db");
     // Only seed when missing or empty: Magisk may already have policies.
-    let write = match fs::metadata(&db) {
-        Ok(m) if m.len() > 0 => false,
-        _ => true,
-    };
+    let write = !matches!(fs::metadata(&db), Ok(m) if m.len() > 0);
     if write {
         fs::write(&db, TEMPLATE).with_context(|| format!("write {}", db.display()))?;
     }
@@ -1157,7 +1154,7 @@ pub fn uninstall_one_click() -> Result<String> {
     let skyward = match (detect_boot(&a)?, detect_boot(&b)?) {
         (BootKind::Skyward, _) => Some(a.clone()),
         (_, BootKind::Skyward) => Some(b.clone()),
-        _ => skyward_slot_now().ok().map(|s| boot_path(s)),
+        _ => skyward_slot_now().ok().map(boot_path),
     };
     let skyward = skyward.context("no Skyward boot image found to mirror")?;
     let tmp = Path::new("/skyward/run/skyward.img");

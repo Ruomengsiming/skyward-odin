@@ -134,7 +134,7 @@ mod tests {
         let mut rose = false;
         let mut fell = false;
         for w in samples.windows(2) {
-            let (a, b) = (i8::from(w[0]).unsigned_abs(), i8::from(w[1]).unsigned_abs());
+            let (a, b) = (w[0].unsigned_abs(), w[1].unsigned_abs());
             if b > a + 8 {
                 rose = true;
             }

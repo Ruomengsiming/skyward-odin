@@ -232,11 +232,7 @@ fn rtnetlink(ty: u16, flags: u16, body: &[u8]) -> Result<()> {
 /// dial-up link is given its own address.
 pub fn add_ipv6(interface: &str, address: Ipv6Addr, prefix: u8) -> Result<()> {
     let index = ifindex(interface)?;
-    let mut body = Vec::new();
-    body.push(libc::AF_INET6 as u8); // ifa_family
-    body.push(prefix); // ifa_prefixlen
-    body.push(0); // ifa_flags
-    body.push(0); // ifa_scope
+    let mut body = vec![libc::AF_INET6 as u8, prefix, 0, 0]; // ifa_family, ifa_prefixlen, ifa_flags, ifa_scope
     body.extend_from_slice(&index.to_ne_bytes()); // ifa_index
     // The address under both names the kernel reads it by.
     for ty in [IFA_ADDRESS, IFA_LOCAL] {
@@ -253,15 +249,9 @@ pub fn add_ipv6(interface: &str, address: Ipv6Addr, prefix: u8) -> Result<()> {
 /// same way the ioctl above does, as one more than it means.
 pub fn add_ipv6_route(interface: &str, gateway: Ipv6Addr, metric: u32) -> Result<()> {
     let index = ifindex(interface)?;
-    let mut body = Vec::new();
-    body.push(libc::AF_INET6 as u8); // rtm_family
-    body.push(0); // rtm_dst_len: a default route
-    body.push(0); // rtm_src_len
-    body.push(0); // rtm_tos
-    body.push(RT_TABLE_MAIN);
-    body.push(RTPROT_BOOT);
-    body.push(RT_SCOPE_UNIVERSE);
-    body.push(RTN_UNICAST);
+    // rtm_family, rtm_dst_len (a default route), rtm_src_len, rtm_tos,
+    // then the table, protocol, scope and type the route takes.
+    let mut body = vec![libc::AF_INET6 as u8, 0, 0, 0, RT_TABLE_MAIN, RTPROT_BOOT, RT_SCOPE_UNIVERSE, RTN_UNICAST];
     body.extend_from_slice(&0u32.to_ne_bytes()); // rtm_flags
     // RTA_GATEWAY: the router the modem named.
     body.extend_from_slice(&20u16.to_ne_bytes());

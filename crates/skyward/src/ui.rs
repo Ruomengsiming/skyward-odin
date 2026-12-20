@@ -703,10 +703,9 @@ fn set_apn(up: bool, apn: &str, subscription: u8, l: Lang) -> Result<()> {
     if up {
         mobile::disconnect_async()?;
         let began = Instant::now();
-        loop {
-            // A status that cannot be read is a provider that cannot be told
-            // anything either: there is no call left here to wait on.
-            let Some(now) = mobile::status() else { break };
+        // A status that cannot be read is a provider that cannot be told
+        // anything either: there is no call left here to wait on.
+        while let Some(now) = mobile::status() {
             // A call is down, and the provider has let go of it, once it says
             // it is not up and no longer names the teardown it is in.
             if !now.connected && now.state != "stopping" {
@@ -2289,7 +2288,7 @@ impl<'a> Pages<'a> {
         // from is mounted; while the version is still missing, read them
         // again on a slow cadence so the home page shows it.
         if self.info.os_version.is_none() {
-            let due = self.version_retry.map_or(true, |at| now >= at + 5_000);
+            let due = self.version_retry.is_none_or(|at| now >= at + 5_000);
             if due {
                 self.version_retry = Some(now);
                 match read_details(self.cfg, &mut self.info, &mut self.unread.details, &mut self.app) {
@@ -3785,7 +3784,7 @@ impl Pages<'_> {
                 }
             }
             Effect::UninstallMagisk => {
-                let outcome = std::panic::catch_unwind(|| crate::magisk::uninstall_one_click())
+                let outcome = std::panic::catch_unwind(crate::magisk::uninstall_one_click)
                     .unwrap_or_else(|_| Err(anyhow!("the uninstall panicked")));
                 match outcome {
                     Ok(note) => {

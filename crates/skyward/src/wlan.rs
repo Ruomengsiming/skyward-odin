@@ -92,7 +92,7 @@ fn persist() -> Result<PathBuf> {
     let at = Path::new("/skyward/persist");
     if !skyward_block::mount::is_mount_point(at)? {
         std::fs::create_dir_all(at).with_context(|| format!("make {}", at.display()))?;
-        skyward_block::mount::mount(&Path::new("/dev/block/by-name/persist"), at, "ext4", &[])?;
+        skyward_block::mount::mount(Path::new("/dev/block/by-name/persist"), at, "ext4", &[])?;
     }
     Ok(at.to_path_buf())
 }
@@ -309,8 +309,8 @@ fn move_passwords() -> Result<usize> {
     let mut kept = read_passwords(safe.clone());
     let mut moved = 0;
     for (ssid, password) in read_passwords(at.join(KEPT)) {
-        if !kept.contains_key(&ssid) {
-            kept.insert(ssid, password);
+        if let std::collections::hash_map::Entry::Vacant(e) = kept.entry(ssid) {
+            e.insert(password);
             moved += 1;
         }
     }
@@ -724,23 +724,23 @@ impl Station {
                 monitor.attach()?;
                 Ok((control, monitor))
             })();
-            if let Ok((control, monitor)) = existing {
-                if let Ok(mac) = iface::hardware_address(&self.cfg.interface) {
-                    return Ok(Running {
-                        child: None,
-                        control,
-                        monitor,
-                        mac,
-                        found: Vec::new(),
-                        lease: None,
-                        asking: None,
-                        asked: 0,
-                        probed: 0,
-                        retry_at: None,
-                        polled_at: Instant::now(),
-                        counted: None,
-                    });
-                }
+            if let Ok((control, monitor)) = existing
+                && let Ok(mac) = iface::hardware_address(&self.cfg.interface)
+            {
+                return Ok(Running {
+                    child: None,
+                    control,
+                    monitor,
+                    mac,
+                    found: Vec::new(),
+                    lease: None,
+                    asking: None,
+                    asked: 0,
+                    probed: 0,
+                    retry_at: None,
+                    polled_at: Instant::now(),
+                    counted: None,
+                });
             }
         }
         let mut child = start_supplicant(&self.cfg, self.libraries.as_deref())?;
@@ -780,12 +780,11 @@ impl Station {
         self.tries = 0;
         self.scan_at = None;
         if let Some(mut r) = self.running.take() {
-            match r.child.take() {
-                Some(mut child) => end(&mut child, Some(&r.control)),
-                // Adopted from another process: only this screen's hold
-                // on it goes; TERMINATE would take the network the UI
-                // just adopted down with it.
-                None => {}
+            // Adopted from another process: only this screen's hold
+            // on it goes; TERMINATE would take the network the UI
+            // just adopted down with it.
+            if let Some(mut child) = r.child.take() {
+                end(&mut child, Some(&r.control));
             }
         }
         if let Err(e) = iface::set_up(&self.cfg.interface, false) {
@@ -1110,10 +1109,10 @@ impl Station {
             self.probe(dns);
         }
         self.poll_link();
-        if let Some(Joined { stage: Stage::Connected(_), .. }) = &self.state.joined {
-            if let Some(j) = &self.state.joined {
-                save_state(j);
-            }
+        if let Some(Joined { stage: Stage::Connected(_), .. }) = &self.state.joined
+            && let Some(j) = &self.state.joined
+        {
+            save_state(j);
         }
     }
 

@@ -215,12 +215,9 @@ pub fn start_directories() -> Result<()> {
     // Only the HIDL directory: the AIDL servicemanager cannot run on this
     // phone (its libbinder is a different build), and starting it as a
     // critical service would crash-loop the device.
-    for (service, program) in [
-        (HARDWARE_DIRECTORY_SERVICE, HARDWARE_DIRECTORY_PROGRAM),
-    ] {
-        if crate::services::running(program).is_none() {
-            skyward_sys::set_prop("ctl.start", service).with_context(|| format!("have init start {service}"))?;
-        }
+    let (service, program) = (HARDWARE_DIRECTORY_SERVICE, HARDWARE_DIRECTORY_PROGRAM);
+    if crate::services::running(program).is_none() {
+        skyward_sys::set_prop("ctl.start", service).with_context(|| format!("have init start {service}"))?;
     }
     let start = Instant::now();
     // Only the HIDL directory: the AIDL servicemanager cannot run on this

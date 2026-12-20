@@ -92,17 +92,23 @@ impl Lang {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_os = "android"))]
     use proc_macro2::{TokenStream, TokenTree};
     use std::collections::BTreeSet;
+    #[cfg(not(target_os = "android"))]
     use std::fs;
+    #[cfg(not(target_os = "android"))]
     use std::path::Path;
+    #[cfg(not(target_os = "android"))]
     use syn::visit::Visit;
 
     /// The texts a source file writes: its string literals, those among a
     /// macro's arguments too.
     #[derive(Default)]
+    #[cfg(not(target_os = "android"))]
     struct Texts(Vec<String>);
 
+    #[cfg(not(target_os = "android"))]
     impl Texts {
         fn tokens(&mut self, tokens: TokenStream) {
             for tree in tokens {
@@ -119,6 +125,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     impl<'ast> Visit<'ast> for Texts {
         fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
             self.0.push(lit.value());
@@ -131,6 +138,7 @@ mod tests {
 
     /// Read into `texts` what every source file in `folder` writes, those
     /// in the folders under it too.
+    #[cfg(not(target_os = "android"))]
     fn read(texts: &mut Texts, folder: &Path) {
         for entry in fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
@@ -145,6 +153,7 @@ mod tests {
 
     /// Every text a table of a language's file holds, those of the tables
     /// under it too.
+    #[cfg(not(target_os = "android"))]
     fn written(table: &toml::Table, texts: &mut Vec<String>) {
         for value in table.values() {
             match value {

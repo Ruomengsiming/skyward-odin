@@ -1343,7 +1343,7 @@ fn start_modem_helpers() {
         let made = std::fs::create_dir_all(at);
         let mounted = match made {
             Ok(()) => skyward_block::mount::mount(
-                &Path::new("/dev/block/by-name/persist"),
+                Path::new("/dev/block/by-name/persist"),
                 at,
                 "ext4",
                 &[],
@@ -2072,6 +2072,7 @@ fn provider_servers() -> Vec<std::net::Ipv4Addr> {
 /// Show Magisk's build and modules, change one module, ask its channel
 /// whether a newer build exists, patch the system slot's boot in place, or
 /// put the runtime the ramdisk carries under /data/adb/magisk.
+#[allow(clippy::too_many_arguments)]
 fn magisk_cmd(
     module: Option<&str>,
     enable: bool,
