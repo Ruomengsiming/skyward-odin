@@ -202,6 +202,7 @@ Screenshots from the phone, not renders of its pages:
 <p align="center">
   <img src="assets/odin/home.png" width="22%" alt="Home page: Skyward's features on the Xiaomi MIX 4, with mobile data connected">
   <img src="assets/odin/mobile-data.png" width="22%" alt="The mobile data page: carrier, signal, APN and address">
+  <img src="assets/odin/magisk.png" width="22%" alt="The Magisk page: the build under /data/adb and its modules, each with a switch">
 </p>
 
 The home page names the phone it is running on — Xiaomi MIX 4, `odin`, on
@@ -209,7 +210,12 @@ OS1.0.8.0.UKMCNXM — with WLAN connected and **mobile data** connected, and its
 features under the search field: install, backup, restore, mount, decrypt, wipe,
 advanced and settings. The mobile-data page is the link the fork adds in recovery:
 connected on 4G to China Telecom, signal, APN `ctnet` and the address, gateway
-and DNS it was given. Wi-Fi stays up alongside it.
+and DNS it was given. Wi-Fi stays up alongside it. The Magisk page is where the
+fork manages root: the build under `/data/adb` (here an alpha build that its
+channel already calls newest), the one-click installs beside it and a way to take
+Magisk away, then the modules it carries — ADB & Fastboot for Android NDK, LSPosed,
+Shamiko and Skyward Slot Switch — each with its own switch. Turning one off takes
+hold at its next boot, not on the touch.
 
 ## Building with a GitHub token
 

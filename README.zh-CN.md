@@ -168,13 +168,18 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 <p align="center">
   <img src="assets/odin/home.png" width="22%" alt="主页：小米 MIX 4 上的 Skyward 各功能，移动数据已连接">
   <img src="assets/odin/mobile-data.png" width="22%" alt="移动数据页：运营商、信号、APN 与地址">
+  <img src="assets/odin/magisk.png" width="22%" alt="Magisk 页：/data/adb 下的构建与它的各模块，各带一个开关">
 </p>
 
 主页标明了它运行在哪台手机上——小米 MIX 4，`odin`，OS1.0.8.0.UKMCNXM——
 WLAN 已连接、**移动数据**已连接，搜索框下是本 fork 的各功能：安装、备份、
 恢复、挂载、解密、清除数据、高级与设置。移动数据页是 fork 在 recovery 里
 新增的那条链路：4G 已连接、中国电信、信号、APN `ctnet` 与分到的地址、网关
-与 DNS。Wi-Fi 与它同时保持在线。
+与 DNS。Wi-Fi 与它同时保持在线。Magisk 页是 fork 管理 root 的地方：
+`/data/adb` 下的构建（这里是一个 alpha 构建，其所属渠道已称它为最新）、
+旁边的一键安装与把 Magisk 卸载掉，再下面是它带的模块——ADB & Fastboot for
+Android NDK、LSPosed、Shamiko 与 Skyward Slot Switch——各带一个开关。关掉
+一个是在下一次启动生效，不是点下去立刻变。
 
 ## 带 GitHub token 构建
 
