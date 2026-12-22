@@ -195,6 +195,22 @@ tested end to end on the phone:
   ship in `devices/odin/libs/` (all AOSP-licensed), so a clone produces an
   image with only one external input left — the stock `boot.img`.
 
+### On the phone
+
+Screenshots from the phone, not renders of its pages:
+
+<p align="center">
+  <img src="assets/odin/home.png" width="22%" alt="Home page: Skyward's features on the Xiaomi MIX 4, with mobile data connected">
+  <img src="assets/odin/mobile-data.png" width="22%" alt="The mobile data page: carrier, signal, APN and address">
+</p>
+
+The home page names the phone it is running on — Xiaomi MIX 4, `odin`, on
+OS1.0.8.0.UKMCNXM — with WLAN connected and **mobile data** connected, and its
+features under the search field: install, backup, restore, mount, decrypt, wipe,
+advanced and settings. The mobile-data page is the link the fork adds in recovery:
+connected on 4G to China Telecom, signal, APN `ctnet` and the address, gateway
+and DNS it was given. Wi-Fi stays up alongside it.
+
 ## Building with a GitHub token
 
 `skyward-net` sends an `Authorization: Bearer` header on its GitHub requests

@@ -161,6 +161,21 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
   `devices/odin/libs/`（全部 AOSP 许可），clone 下来只需再提供一个 stock
   `boot.img` 就能出镜像。
 
+### 真机截图
+
+手机上的实拍，不是页面的渲染图：
+
+<p align="center">
+  <img src="assets/odin/home.png" width="22%" alt="主页：小米 MIX 4 上的 Skyward 各功能，移动数据已连接">
+  <img src="assets/odin/mobile-data.png" width="22%" alt="移动数据页：运营商、信号、APN 与地址">
+</p>
+
+主页标明了它运行在哪台手机上——小米 MIX 4，`odin`，OS1.0.8.0.UKMCNXM——
+WLAN 已连接、**移动数据**已连接，搜索框下是本 fork 的各功能：安装、备份、
+恢复、挂载、解密、清除数据、高级与设置。移动数据页是 fork 在 recovery 里
+新增的那条链路：4G 已连接、中国电信、信号、APN `ctnet` 与分到的地址、网关
+与 DNS。Wi-Fi 与它同时保持在线。
+
 ## 带 GitHub token 构建
 
 `skyward-net` 在构建时带了 `SKYWARD_GITHUB_TOKEN` 的话，给 GitHub 请求加
