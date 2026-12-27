@@ -56,35 +56,8 @@ const MUX_ID: u8 = 1;
 /// system up, and the final WDS 0x00A2 selects the data path. The delays
 /// are the ones the RIL's own trace showed. That last step's TLV 0x11 is
 /// [`MUX_ID`]; the two are changed together.
-const PROVISION_SPEC: &str = r#"0 DMS 0003 12010001
-41 DMS 002d
-136 UIM 0076 01010000
-156 UIM 002e 01040097080000
-216 UIM 002a 010200070002040001000000
-800 UIM 0020 0102000600020500e22f02003f03040000000000
-820 UIM 0039 0112000110a0000003431002ff86ff0389ffffffff
-840 UIM 0024 0102000000020900304f06003f107f3a5f
-860 UIM 0039 0112000110a0000000871002ff86ff0389ffffffff
-880 UIM 002a 0102000100029e0001001600076f04003fff7f116f04003fff7f126f04003fff7f136f04003fff7f146f04003fff7f156f04003fff7f176f04003fff7f186f04003fff7f196f04003fff7f3b6f04003fff7f3c6f04003fff7f406f04003fff7f466f04003fff7fc56f04003fff7fc66f04003fff7fc76f04003fff7fcb6f04003fff7f3a6f04003f107f3b6f04003f107f3c6f04003f107f406f04003f107f4a6f04003f107f
-900 UIM 002a 010200060002040001000000
-920 UIM 0039 0112000110a0000003431002ff86ff0389ffffffff
-940 UIM 0039 0112000110a0000000871002ff86ff0389ffffffff
-980 UIM 0021 0102000000020900304f06003f107f3a5f03040001004000
-1000 UIM 0020 0102000000020700ad6f04003fff7f03040000000000
-1020 UIM 0020 0102000000020700ad6f04003fff7f03040000000000
-1040 UIM 0020 0102000000020700076f04003fff7f03040000000000
-1060 UIM 0021 0102000000020900304f06003f107f3a5f03040002004000
-1080 UIM 0020 0102000000020700076f04003fff7f03040000000000
-1100 UIM 002a 010200000002b40101003800076f04003f207f116f04003f207f126f04003f207f136f04003f207f146f04003f207f156f04003f207f176f04003f207f186f04003f207f196f04003f207f466f04003f207fc56f04003f207fc66f04003f207fc76f04003f207fcb6f04003f207f076f04003fff7f116f04003fff7f126f04003fff7f136f04003fff7f146f04003fff7f156f04003fff7f176f04003fff7f186f04003fff7f196f04003fff7f3b6f04003fff7f3c6f04003fff7f406f04003fff7f466f04003fff7fc56f04003fff7fc66f04003fff7fc76f04003fff7fcb6f04003fff7f3a6f04003f107f3b6f04003f107f3c6f04003f107f406f04003f107f4a6f04003f107f3a4f06003f107f3a5f334f06003f107f3a5f094f06003f107f3a5f114f06003f107f3a5f254f06003f107f3a5f314f06003f107f3a5f504f06003f107f3a5f4a4f06003f107f3a5f4b4f06003f107f3a5f4c4f06003f107f3a5f3b4f06003f107f3a5f344f06003f107f3a5f0a4f06003f107f3a5f134f06003f107f3a5f264f06003f107f3a5f324f06003f107f3a5f504f06003f107f3a5f4a4f06003f107f3a5f4b4f06003f107f3a5f4c4f06003f107f3a5f
-1120 UIM 0020 0102000700020500e22f02003f03040000000000
-1160 NAS 0034
-1180 DMS 002d
-1200 NAS 006c 110200ffff1302000a00150200ffff1702000a0019020001001d0200ffff1f0200ffff2102000a00230200ffff250200280027020014002902003c002a020003052c020028002e04000000a0403004000000803f3204000000803f34020028003602003c003702000305
-1220 NAS 0002 12010001
-1240 NAS 0070 0108000000000000000000
-1260 NAS 0003 100100011301000014010001150100011701000118010001190100011a0100011e0100011f0100012201000024010001270100012c01000130010001380100014c0100014d010001
-1280 NAS 0075 01010001
-1300 NAS 00cc"#;
+const PROVISION_SPEC: &str = r#"0 UIM 0047
+300 UIM 002f"#;
 
 /// Name the QMI step that failed, so a timeout says which service was
 /// silent rather than only that some call timed out.
@@ -304,6 +277,9 @@ pub struct Modem {
     wds: Endpoint,
     wda: Endpoint,
     dpm: Endpoint,
+    /// The call handle StartNetwork (0x20) returns, needed by
+    /// GetPacketStatistics (0x25) and other per-call WDS queries.
+    call_handle: std::sync::atomic::AtomicU32,
 }
 
 /// What the SIM card reports about itself.
@@ -359,6 +335,7 @@ impl Modem {
             wds: pick(service::WDS)?,
             wda: pick(service::WDA)?,
             dpm: pick(service::DPM)?,
+            call_handle: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -401,7 +378,7 @@ impl Modem {
                     uim.node, uim.port,
                     wds.node, wds.port,
                 ));
-                return Ok(Self { sock, dms, nas, uim, wds, wda, dpm });
+                return Ok(Self { sock, dms, nas, uim, wds, wda, dpm, call_handle: std::sync::atomic::AtomicU32::new(0) });
             }
             let seen = format!(
                 "wds={} dms={} nas={} uim={} wda={} dpm={}",
@@ -456,8 +433,10 @@ impl Modem {
     /// Set DMS operating mode (0 = ONLINE) with qcril's 12-byte payload
     /// (mode u8 + TLV 0x10 five zero bytes). Needed before a data call:
     /// the modem sits in mode 5 after bring-up and will not register.
+    /// AERA sends only TLV 0x01{0}, but its modem comes up via
+    /// modem_loader.ko in a state that does not need the extra TLV;
+    /// ours comes via /dev/subsys_modem and does.
     pub fn set_online(&self) -> io::Result<()> {
-        // qcril's exact 12-byte ONLINE payload: mode=0 + TLV 0x10 (5 zero bytes)
         let content = [
             0x01, 0x01, 0x00, 0x00, // mode ONLINE
             0x10, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -698,14 +677,24 @@ impl Modem {
         // is not a refusal on its own.
         let domain_ok =
             domain.as_deref().is_none_or(|v| v.len() >= 2 && v[0] == 1 && (v[1] == 2 || v[1] == 3));
+        // AERA's LteServiceAvailable() (session.cpp:878) requires TLV 0x14
+        // to report service status 2 (AVAILABLE) in both the serving and
+        // true-service fields. Without it the modem has no data path.
+        let lte_ok = lte.as_deref().is_none_or(|v| v.len() >= 2 && v[0] == 2 && v[1] == 2);
         let hex = |f: Option<&Vec<u8>>| f.map(hex::encode).unwrap_or_else(|| "none".to_string());
+        let lte_detail = hex(lte.as_ref());
+        let _ = skyward_sys::kmsg(&format!(
+            "cellular: NAS 0x4d lte={lte_detail} domain={} hdr={}",
+            hex(domain.as_ref()),
+            hex(hdr.as_ref()),
+        ));
         Ok(Attach {
-            attached: ps == Some(1) && domain_ok,
+            attached: ps == Some(1) && domain_ok && lte_ok,
             detail: format!(
                 "ps={} domain={} lte={} hdr={}",
                 ps.map(attach_state).unwrap_or_else(|| "none".to_string()),
                 hex(domain.as_ref()),
-                hex(lte.as_ref()),
+                lte_detail,
                 hex(hdr.as_ref()),
             ),
         })
@@ -832,6 +821,16 @@ impl Modem {
             let _ = skyward_sys::kmsg(&format!("cellular: the data call was refused: {reason}"));
             return Err(refused(&format!("the modem refused the data call: {reason}"), &body));
         }
+        // The call handle (TLV 0x01) is what per-call WDS queries like
+        // GetPacketStatistics (0x25) need.
+        let handle = qmi::tlvs(&body)
+            .into_iter()
+            .find(|(t, _)| *t == 0x01)
+            .and_then(|(_, v)| v.get(..4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes))
+            .unwrap_or(0);
+        self.call_handle.store(handle, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("cellular: call handle {handle:#010x}");
+        let _ = skyward_sys::kmsg(&format!("cellular: call handle {handle:#010x}"));
         // The call is up. The rmnet interface is made in `address`, once the
         // session reports connected and the modem's settings are in hand:
         // AERA's working dial creates the link only after 0x22==2 and the
@@ -1028,9 +1027,10 @@ impl Modem {
     /// is logged so the fields can be read off later — the mask 0xff asks
     /// for the basic TX/RX packet and byte counts.
     pub fn wds_stats(&self) {
+        let handle = self.call_handle.load(std::sync::atomic::Ordering::Relaxed);
         let mut c = Client::new(&self.sock);
         let mut content = Vec::new();
-        tlv(&mut content, 0x01, &0xffu32.to_le_bytes());
+        tlv(&mut content, 0x01, &handle.to_le_bytes()); // call handle
         match c.request(self.wds, 0x0025, &content, REPLY) {
             Ok(body) => {
                 eprintln!("cellular: WDS 0x25 stats reply body={}", hex::encode(&body));
@@ -1569,14 +1569,14 @@ pub fn connect(apn: &str, pin: Option<&str>) -> io::Result<String> {
     // The daemon owns the modem and the data call, so this dial is not the
     // recovery's to make beside it: both would take the same QMI services and
     // one link, and the daemon's is the one that carries the system's traffic.
-    // Said before anything is opened, so nothing here is left half started.
+    // When the provider is present, delegate to it: its dial is the verified
+    // one (rx=5/5 on this device) and the recovery's own dial would take the
+    // same QMI services a second time.
     if daemon_present() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "the mobile data daemon owns the modem and the data call ({DAEMON_SOCKET} is there): use its socket commands instead of this CLI, or stop it first"
-            ),
-        ));
+        let _ = skyward_sys::kmsg("cellular: AERA provider owns the modem; delegating the dial");
+        crate::mobile::connect(apn, 1).map_err(|e| io::Error::other(e.to_string()))?;
+        // The provider creates the link under its own name; report it.
+        return Ok("rmnet_aera".to_string());
     }
     // The APN belongs to the inserted card, so an empty one is asked of the
     // modem — its default settings first, then the profile store — instead of

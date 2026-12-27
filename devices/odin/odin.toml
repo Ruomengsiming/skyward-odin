@@ -184,7 +184,7 @@ ready_hardware_service = "android.hardware.gatekeeper@1.0::IGatekeeper/default"
 # is owned by the external provider program that a program below starts,
 # and that provider refuses to take over a modem someone else started.
 [modem]
-reprobe = ["soc:qcom,ipa_fws"]
+reprobe = ["soc:qcom,ipa_fws", "4080000.qcom,mss"]
 # Start the vendor rmt_storage and tftp_server. They are the recovery's
 # share of the modem's userspace, and without them the modem cannot reach
 # its EFS and its QMI services never register.
