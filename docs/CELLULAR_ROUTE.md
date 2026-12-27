@@ -1,0 +1,158 @@
+# 蜂窝数据：原理性路线（唯一权威）
+
+> 本文整合 `CELLULAR.md`（权威验收/路线）、`CELLULAR_HISTORY.md`（原始实验日志）、
+> `CELLULAR_PORTABLE.md`（可移植 modem 启动）、`CELLULAR_PROGRESS_REPORT.md`（历史断点）、
+> `ADAPT_PROMPT*.md`、`FEATURES.md`、`qrtr_servers_recovery.txt`、`replay_spec_v2.txt`。
+> 只保留**必要的原理、路线与结果**；其余为冗余，不再重复。
+>
+> 目标：Skyward recovery **自己**把蜂窝数据拨起来（不依赖 AERA provider 守护进程），
+> 效果等价于已端到端验证过的 AERA provider（`mobile_data_odin/`，5/5 ICMP）。
+>
+> 设备：Xiaomi MIX 4（odin / SM8350），serial `<serial>`，recovery-as-boot，A/B，只写 `boot_b`。
+
+---
+
+## 0. 三条判据（先读，贯穿全文）
+
+1. **计数不等于通**。只认 `rmnet_aera`/`rmnet_skyward` 的 `rx_bytes`/`rx_packets` 增长 **加上** 真实流量（`toybox ping`）。`rmnet_ipa0.tx_dropped >= tx_packets` 在健康时也成立，不是故障判据。
+2. **"registered" ≠ "attached"**。PS 附着判据是 `NAS 0x24` TLV 0x01 的 **byte2 == 1**，且 `NAS 0x4d` TLV 0x19 的 domain ∈ {2 PS, 3 CS_PS}。byte1 是 CS 附着，不是 RAT。
+3. **`subsys8 = OFFLINING` 在冷启动时是正确的**（modem 只在首次 dial 时才拉起）。
+
+---
+
+## 1. 原理性路线（冷启动 → 可用数据）
+
+每一层「谁写、什么机制、为什么」。**每个对象只有一个写入者。**
+
+| # | 步骤 | 机制 / 为什么 |
+|---|---|---|
+| 1 | 基线 | `subsys8/state` = `OFFLINING` 是设计使然。只读。 |
+| 2 | **IPA 固件** | 把 7 个文件 `ipa_fws.{mdt,elf,b00..b04}` 从 `/vendor/firmware` 拷到 `/etc/firmware`。**必须在 `mount_system_slotselect()` 之后**——init 把 modem 分区 bind 到 `/vendor/firmware`，遮住 vendor erofs 副本，早拷会 `ENOENT`。 |
+| 3 | **IPA 上电（只写一次）** | `write("/dev/ipa","1")` → 驱动 `subsystem_get("ipa_fws")` → PIL boot。成功标志：`subsys0/state=ONLINE`、出现 `rmnet_ipa0`、dmesg `IPA FW loaded successfully` / `IPA driver is now in ready state`。**IPA 必须先于 modem 上电**，否则 modem ONLINE 后约 7s `enl2_dl` 崩。 |
+| 4 | **helpers** | 起 `/vendor/bin/rmt_storage` + `/vendor/bin/tftp_server`（`LD_LIBRARY_PATH=/vendor/lib64:/system/lib64`，句柄 `mem::forget`）；挂 persist ext4 → `MS_BIND` 到 `/mnt/vendor/persist`。**没有这两个，modem 拿不到 EFS，QMI 服务永不注册**（实测 20s 无服务 vs 1.4s 全起）。 |
+| 5 | **modem 启动** | 纯用户态 `open("/dev/subsys_modem", O_RDWR)` 并**持住 fd**（`mem::forget`）→ refcnt>0 → `subsys8` ONLINE。内核 fops 只有 `.open/.release`，**没有** ioctl/write/read；写任何值都 `EINVAL`。等价于 `modem_loader.ko`，但无需自研模块。 |
+| 6 | **rmnet 模块** | `rmnet_ctl`/`rmnet_core`/`rmnet_offload`/`rmnet_shs`（odin **没有 ipanetm**），须在 IPA 重探测前加载。 |
+| 7 | **QMI/QRTR 发现** | `AF_QIPCRTR`（Android bionic = **42**）socket。先 NAS(3)，再同 node 的 WDS(1)/DMS(2)/UIM(11)/WDA(26)/DPM(47)。**端口每靴漂移，必须运行时查**：向 node0/port `0xfffffffe` 发 20 字节 `type=10 NEW_LOOKUP`，收 `type ∈ {3,4}` 的 SERVER 广播。 |
+| 8 | **SIM/UIM** | `UIM 0x2f` 状态、`0x47` 身份、**至多一次** `0x38` 激活 USIM、PIN 用 `0x26`（不重发）。 |
+| 9 | **绑订阅** | `WDS 0xaf`（u32 sub）→ `WDS 0xb0` 读回（TLV 0x10 必须等于请求）→ `NAS 0x45`（u8 = sub−1）。绑定是**按客户端**的。 |
+| 10 | **注册轮询** | `NAS 0x24` 20×750ms × 2 轮，轮间重绑。**`QMI error 74` 不是失败**。 |
+| 11 | **一次性 IPA 硬件数据口** | 每靴一次：IPA ioctl **op 3**（endpoint）+ **op 0x10**（pipes）→ 实测 **1 / 2 / 20**；`DPM 0x20` TLV 0x11 = `{1,4,1,2,20}`；`WDA 0x20` QMAP 协商。**不要每次拨号重发**。 |
+| 12 | **绑数据路径** | `WDS 0x00a2`（TLV 0x10 = `{4,<endpoint>}`，TLV 0x11 = **mux 1**）→ `WDS 0x004d`（IPv4）。 |
+| 13 | **拨号** | `WDS 0x20`（TLV 0x14 = APN 字节，TLV 0x19 = 4）→ 响应带 **session handle（TLV 1）**。APN 为空时才解析：`WDS 0x2c` ×4 → `0x2a`/`0x2b`；剥 `@realm`；跳过 `IMS/MMS/XCAP/SOS`。 |
+| 14 | **等会话连上** | `WDS 0x22` 轮询，TLV 0x01 **== 2** 才继续。**这是 p10/p11 卡住的地方**。 |
+| 15 | **建 rmnet 子链接** | `RTM_NEWLINK` kind=`rmnet`，parent `rmnet_ipa0`，mux **1**（u16），`IFLA_RMNET_FLAGS` = `0xbc000071`/`0xffffffff`（8 字节）。**`IFLA_LINKINFO` 必须是 18，不是 2**（见 §3）。父链建前 down、建后 up。 |
+| 16 | **IPA 数据通道** | ioctl `0x89fd` on `rmnet_ipa0`：**op 6** `{6,0x1e,0,0,0,0}`、**op 7** `{7,0x3e,16384,32,0,0}`、**op 5** `{5,1,"<ifname>"}`（mux→netdev 注册）。op 6/7 的 `EINVAL(22)` 是「已编程」，**不是故障**。 |
+| 17 | **地址/路由/DNS** | `WDS 0x2d`（mask **0x2310**）：0x1e 地址 / 0x20 网关 / 0x21 掩码 / 0x15,0x16 DNS / 0x29 MTU → 配地址、`route add default via <gw> dev <if> metric 30000`、`up`。DNS 写 `/skyward/run/cellular-dns`（不覆盖 WLAN 的），且**仅当 `/sys/class/net/wlan0/carrier != "1"`** 时才改 `/etc/resolv.conf`。 |
+
+第二拨同一靴：跳过第 5–11 步（modem 是 boot-long 事实），直接走数据路径。
+
+---
+
+## 2. 结果与现状
+
+### 2.1 已被真机端到端验证的（AERA provider，2026-12-19 验收）
+IPA 自动上电、provider 自动启动、空 APN 解析为 `ctnet`、`rmnet_aera` 拿到地址/网关、
+**真实 ICMP 5/5**（`rx_bytes` 0→420）、关→开约 1s、WiFi 优先/回落、`wlan0` 有 carrier 时不被抢解析器。
+
+### 2.2 Skyward 自身 dial 的进度（本仓库 `crates/skyward/src/cellular.rs`）
+
+| 里程碑 | 状态 |
+|---|---|
+| IPA 固件 + `rmnet_ipa0` | ✅ |
+| modem 启动（`/dev/subsys_modem` 持 fd） | ✅ |
+| helpers（rmt_storage/tftp_server/persist） | ✅ |
+| QRTR/QMI 服务注册 | ✅（`dms/nas/uim/wds` 均应答） |
+| SIM Ready + CS 注册 + PS ATTACHED（`radio=5GNR`） | ✅ |
+| `WDS 0x00a2` / `0x004d` / `0x0020` | ✅（handle 如 `0x3ec1a7f0`） |
+| **rmnet 子链接创建** | ✅ **p9 修复 `IFLA_LINKINFO` 后** |
+| **数据会话 connected（`WDS 0x22`==2）** | ❌ **当前唯一拦路虎** |
+| 地址/路由/DNS/真实流量 | ❌（依赖上一行） |
+
+### 2.3 关键根因（本轮新发现，docs 里没有）
+
+**`crates/skyward-net/src/iface.rs` 的 `IFLA_LINKINFO` 曾被写成 `2`，正确值是 `18`。**
+`2` 是 `IFLA_BROADCAST`（`NLA_BINARY, len=32`），内核把整个 LINKINFO 载荷当广播地址量长度：
+- flags 8 字节 → 载荷 40 > 32 → `-ERANGE(-34)`
+- flags 4 字节/无 → 载荷 ≤32 → 过长度校验但 kind 不可见 → `-EOPNOTSUPP(-95)`
+
+这**完全解释**了历史上一律 `-34/-95`、父链 up/down 都救不回来的现象。改为 `18` 后内核才读到
+`kind=rmnet` 并调用 `rmnet_newlink`（p9/p11 的 ack 显示属性类型变成 `0x8012`，`rmnet_skyward` 建成）。
+
+### 2.4 p 系列镜像（刷在 `boot_b`）
+
+| 镜像 | 改动 | 结果 |
+|---|---|---|
+| p8 | 建链前父链 down、建后 up | 仍 `-34/-95`（父链假设证伪） |
+| p9 | **`IFLA_LINKINFO` 2→18** | `rmnet_skyward` 建成 ✅ |
+| p10 | 建链后 `WDS 0x22` 轮询 + `0x2d` mask `0x2310` | `0x22` 20s 内不 connected |
+| p11 | 加诊断（打 `0x00a2/0x4d/0x20` 响应、`0x22` 状态） | 三个 QMI 全成功，会话仍不连 |
+| p12 | 建链后加 **IPA op 6/7/5** | **已刷入，待测** |
+
+---
+
+## 3. 必要的参考（只留会用到的）
+
+**QMI 报文 id**：NAS 0x24/0x4d/0x45/0x33/0x44；WDS 0x00a2、0x004d、0x0020、0x002c、0x002a、0x002b、
+0x002d、0x0022、0x00af、0x00b0；DPM 0x20（TLV 0x11）；WDA 0x20；UIM 0x2f/0x47/0x38/0x26。
+
+**TLV 关键值**：`0x00a2` → 0x10 `{4,<endpoint>}`、0x11 = mux 1；`0x0020` → 0x14 APN、0x19 = 4；
+`0x002d` → mask 0x2310，读 0x1e/0x20/0x21/0x15/0x16/0x29。
+
+**报文框**：`type(1) + len(2, LE) + value`；**TLV 之间不加填充**；TLV 0x02 = `{u16 result, u16 error}`。
+
+**IPA ioctl**：`0x89fd`，作用于 `rmnet_ipa0`，6 个 u32 字；op 3/0x10 查询、op 5/6/7 编程；
+op 6/7 的 `EINVAL(22)` 视为已编程。
+
+**常量**：`MUX_ID = 1`、`SUBSCRIPTION = 1`、`IFLA_LINKINFO = 18`、
+`IFLA_RMNET_FLAGS = 0xbc000071/0xffffffff`、路由 metric `30000`（CLI 旧值 601）。
+
+**文件/开关**：`/tmp/aera-cellular/status.json`（provider 真相）、`/skyward/run/{wlan-dns,cellular-dns}`。
+
+**红线（仍然有效）**：R1 不写两次 `/dev/ipa`；R2 不写 `subsysN/state`；R3 不写 `boot_adsp/ssr`；
+R4 不 unbind/bind `subsys-pil-tz`；R5 不 `rmmod/insmod`；R8 不硬编码 APN；R9 不加 `ipacm`；
+R11 op 6/7 `EINVAL` 不致命；R14 只刷 `boot_b`、只 `fastboot reboot recovery`；
+R15 设备上只有 `ifconfig`/`toybox ping`，**没有** `ip`/`route`/`ping`；R17 不硬编码 QMI 端口。
+
+**构建/刷写**（`workdir=<repo root>`）：
+```
+$env:ANDROID_NDK_HOME='<NDK>'
+cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward
+$env:SKYWARD_ODIN_STOCK='<stock-boot-odin.img>'
+$env:SKYWARD_ODIN_OUT='<out>/skyward-odin-pN.img'
+$env:SKYWARD_ODIN_QEMU='<qemu-aarch64-static>'
+& $env:MIMO_PYTHON devices\odin\pack\build.py
+```
+刷写走 `android-debug-mcp`：`device_reboot(bootloader)` → `fastboot_flash(boot,b,backup=boot_b.img)` →
+`fastboot_reboot(recovery)`。备份 `backups/<serial>/boot_b.img`
+（sha256 `f695fec8…`）。`/tmp` 是 tmpfs，每次重启清空，探针要重推。
+
+---
+
+## 4. 下一步（唯一未解：数据会话不连）
+
+**现象**：`0x00a2`/`0x004d`/`0x0020` 全部 QMI SUCCESS（拿到 session handle），
+`rmnet_skyward` 建成，但 `WDS 0x22` 的 TLV 0x01 在 60s 内始终 ≠ 2，故 `0x2d` 无设置。
+
+**待测（p12）**：第 16 步的 IPA op 6/7/5 是否让会话连上。若无变化，按序排查：
+1. `WDS 0x20` 的 APN 形式：provider 用 TLV 0x14（本实现一致）；系统成功那笔（Dial B）**不带 APN**（`16010000 19010004 35010001 39010001 3d010001 3e08…`）。两种都试。
+2. `WDS 0x22` 的 TLV 0x01 实际值（0=inactive/1=connecting/2=connected/3=disconnecting）——已加诊断打印。
+3. mux 是否必须与 `0x00a2` 的 TLV 0x11 一致（本实现两边都是 1）。
+4. PS 附着判据是否真满足（`NAS 0x24` byte2==1 且 `NAS 0x4d` domain∈{2,3}）——`0x46` 通常意味着 PS 未附着。
+
+**验收**：`rmnet_skyward` 有地址/网关、`rx_bytes` 随真实 `toybox ping 223.5.5.5` 增长、
+`ifconfig` 显示 `UP RUNNING`。
+
+---
+
+## 5. 已判定为冗余/过时（不要再据此行动）
+
+- `CELLULAR_PROGRESS_REPORT.md`：2026-12-15 断点，「PS 附着=唯一卡点」已被后续证伪，作历史留档。
+- `ADAPT_PROMPT.md` §G5「PS 永不着附的硬墙」：过时；§G1 的 `reprobe` 若加 `4080000.qcom,mss` 会让
+  Skyward 与 provider 抢 modem，**保持 `odin.toml` 只有 `soc:qcom,ipa_fws`**。
+- `WLAN_FORK_NOTES.md`：纯 WLAN/PR，唯一有用一句「`[wlan] firmware` 与 `ipa_fws.*` 同在
+  `/etc/firmware`，缺 `qca6490/amss.bin` 会内核 panic」。
+- `ADAPT_PROMPT_FORK_ODIN.md`：自述「❌ 蜂窝网络」，只留 v0.6.1 基线与路径。
+- `replay_spec_v2.txt`：是**超集轨迹**不是最小 bring-up；含 `DMS 0x2e` 会崩 modem
+  （`EX:kernel:0x0:enl2_dl:0x15c`），去全部 `DMS 0x2e` 后能跑；无端口列；约 4h40m 实时。
+  只作数据参考，不当脚本跑。
+- `qrtr_servers_recovery.txt`：健康启动的服务表基线，**端口不可当值用**（每靴漂移）。
