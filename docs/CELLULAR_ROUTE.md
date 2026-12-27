@@ -59,14 +59,39 @@ IPA 自动上电、provider 自动启动、空 APN 解析为 `ctnet`、`rmnet_ae
 | 里程碑 | 状态 |
 |---|---|
 | IPA 固件 + `rmnet_ipa0` | ✅ |
-| modem 启动（`/dev/subsys_modem` 持 fd） | ✅ |
+| modem 启动（`modem_loader.ko` finit_module） | ✅ |
 | helpers（rmt_storage/tftp_server/persist） | ✅ |
 | QRTR/QMI 服务注册 | ✅（`dms/nas/uim/wds` 均应答） |
 | SIM Ready + CS 注册 + PS ATTACHED（`radio=5GNR`） | ✅ |
-| `WDS 0x00a2` / `0x004d` / `0x0020` | ✅（handle 如 `0x3ec1a7f0`） |
-| **rmnet 子链接创建** | ✅ **p9 修复 `IFLA_LINKINFO` 后** |
-| **数据会话 connected（`WDS 0x22`==2）** | ❌ **当前唯一拦路虎** |
-| 地址/路由/DNS/真实流量 | ❌（依赖上一行） |
+| `WDS 0x00a2` / `0x004d` / `0x0020` | ✅（handle 如 `0x68d28500`） |
+| rmnet 子链接创建 | ✅（`rmnet_aera`，IFLA_LINKINFO 18） |
+| **数据会话 connected（`WDS 0x22`==2）** | ✅ |
+| **地址/路由/DNS** | ✅（metric 30000、MTU 1500、双 DNS） |
+| **真实上下行流量（net_verify）** | ✅ **sent=5 received=5 loss=0%** |
+
+### 2.3 DL=0 根因与修复（2026-12-28 已验证）
+
+**两个问题叠加导致 DL=0：**
+
+1. **provision 重放的 NAS 消息干扰 modem 数据通路**
+   - 原 `PROVISION_SPEC` 是 RIL 抓包序列，含 NAS 0x006c（大载荷 SET）、0x0002/0x0070/0x0003/0x0075/0x00cc 等 AERA 不发的消息
+   - 这些消息把 modem 的数据通路状态改成了 AERA 不产生的形态
+   - **修复**：替换为 AERA 最小 UIM 序列 `0 UIM 0047` + `300 UIM 002f`（SimIdentities + GetSimCards），足以让 QMI 服务注册
+   - 完全去掉 provision → QMI 服务不注册（wds/dms/nas/uim/wda/dpm 全 false）
+
+2. **reprobe 列表缺少 `4080000.qcom,mss`**
+   - modem 启动代码在 `main.rs` 的 `else if device == "4080000.qcom,mss"` 分支里
+   - 从 reprobe 移除后该分支永不执行 → modem 不启动 → QMI 服务不注册
+   - **修复**：`odin.toml` reprobe 恢复为 `["soc:qcom,ipa_fws", "4080000.qcom,mss"]`
+
+**验证结果**：
+
+| 指标 | 修复前 | 修复后 |
+|---|---|---|
+| net_verify | sent=5, received=0 | **sent=5, received=5** |
+| rxPackets | 0 | **12（持续增长）** |
+| rxBytes | 0 | **992** |
+| loss | 100% | **0%** |
 
 ### 2.3 关键根因（本轮新发现，docs 里没有）
 
@@ -89,24 +114,18 @@ IPA 自动上电、provider 自动启动、空 APN 解析为 `ctnet`、`rmnet_ae
 | p12 | 建链后加 **IPA op 6/7/5** | 已测：`0x00a2/0x4d/0x20` 全 SUCCESS，会话仍不连 |
 | p13 | 同上 + APN 解析 / mode cycle / 更多日志 | 已测：`0x20` SUCCESS（handle `0x90efc1e4`），`0x22` 仍不 connected |
 
-### 2.5 当前停止点（2026-12-27，子代理已取消）
+### 2.5 当前状态（2026-12-28）
 
-**已确证**：`WDS 0x00a2`（`02040000000000`）、`0x004d`（`02040000000000`）、`0x0020`（`02040000000000`
-+ handle TLV 0x01）三笔 QMI 全部 SUCCESS；`rmnet_skyward` 建成（MTU 1500、kind=rmnet）；
-`rmnet_ipa0` 建链后 `UP RUNNING`（MTU 9216）。
+**已达成**：纯 Rust 拨号 DL=100%（`net_verify` sent=5 received=5 loss=0%，rxPackets 持续增长）。
 
-**未解**：`WDS 0x22` 的 TLV 0x01 始终 ≠ 2（p10 20s、p13 60s 均不 connected），故 `0x2d` 无设置、
-`rmnet_skyward` 保持 `[NO FLAGS]`/down、无地址、rx/tx=0。`toybox ping` 因 `ping_group_range` 被拒，
-未取得真实流量证据。
+**Git 分支**：
+- `main`：provider 路线（AERA 服务定义 + modem_loader.ko + providers/ 源码）
+- `cellular/rust-dial`：纯 Rust 拨号（DL=100%）
 
-**已排除**：父链 up/down（p8）；`IFLA_LINKINFO`（p9 已修）；`0x00a2/0x4d/0x20` 报文本身；
-`IPA op 6/7/5` 缺失（p12/p13 已补，不改变结论）。
-
-**下次继续的建议顺序**：
-1. 先确认 p13 二进制与工作树一致（p13 出镜像后又加了日志，未再出镜像）；重新构建并实测一次，
-   确认 `0x22` 的实际状态值与 `ipa_channel` 三个 ioctl 的 errno 是否如预期。
-2. 试 `WDS 0x20` 不带 APN（系统成功那笔 Dial B 形如
-   `16010000 19010004 35010001 39010001 3d010001 3e08…`），与带 APN（TLV 0x14）各测一次。
+**待验证**：
+1. `/dev/subsys_modem` 回退是否也能通（移走 modem_loader.ko 测试）
+2. WDS 0x25 TLV 格式修正（当前 MALFORMED_MSG）
+3. T15.3-15.7 交付链
 3. 若仍不连，怀疑 PS 附着判据未真满足（`NAS 0x24` byte2==1 且 `NAS 0x4d` domain∈{2,3}），
    回到注册层核查，而不是继续在 WDS 层加报文。
 
