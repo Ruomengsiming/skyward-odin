@@ -60,9 +60,7 @@ const PROVISION_SPEC: &str = r#"0 DMS 0003 12010001
 41 DMS 002d
 136 UIM 0076 01010000
 156 UIM 002e 01040097080000
-196 WDS 00af 01040002000000
 216 UIM 002a 010200070002040001000000
-764 WDS 00af 01040001000000
 800 UIM 0020 0102000600020500e22f02003f03040000000000
 820 UIM 0039 0112000110a0000003431002ff86ff0389ffffffff
 840 UIM 0024 0102000000020900304f06003f107f3a5f
@@ -71,7 +69,6 @@ const PROVISION_SPEC: &str = r#"0 DMS 0003 12010001
 900 UIM 002a 010200060002040001000000
 920 UIM 0039 0112000110a0000003431002ff86ff0389ffffffff
 940 UIM 0039 0112000110a0000000871002ff86ff0389ffffffff
-960 NAS 0045 01010001
 980 UIM 0021 0102000000020900304f06003f107f3a5f03040001004000
 1000 UIM 0020 0102000000020700ad6f04003fff7f03040000000000
 1020 UIM 0020 0102000000020700ad6f04003fff7f03040000000000
@@ -80,7 +77,6 @@ const PROVISION_SPEC: &str = r#"0 DMS 0003 12010001
 1080 UIM 0020 0102000000020700076f04003fff7f03040000000000
 1100 UIM 002a 010200000002b40101003800076f04003f207f116f04003f207f126f04003f207f136f04003f207f146f04003f207f156f04003f207f176f04003f207f186f04003f207f196f04003f207f466f04003f207fc56f04003f207fc66f04003f207fc76f04003f207fcb6f04003f207f076f04003fff7f116f04003fff7f126f04003fff7f136f04003fff7f146f04003fff7f156f04003fff7f176f04003fff7f186f04003fff7f196f04003fff7f3b6f04003fff7f3c6f04003fff7f406f04003fff7f466f04003fff7fc56f04003fff7fc66f04003fff7fc76f04003fff7fcb6f04003fff7f3a6f04003f107f3b6f04003f107f3c6f04003f107f406f04003f107f4a6f04003f107f3a4f06003f107f3a5f334f06003f107f3a5f094f06003f107f3a5f114f06003f107f3a5f254f06003f107f3a5f314f06003f107f3a5f504f06003f107f3a5f4a4f06003f107f3a5f4b4f06003f107f3a5f4c4f06003f107f3a5f3b4f06003f107f3a5f344f06003f107f3a5f0a4f06003f107f3a5f134f06003f107f3a5f264f06003f107f3a5f324f06003f107f3a5f504f06003f107f3a5f4a4f06003f107f3a5f4b4f06003f107f3a5f4c4f06003f107f3a5f
 1120 UIM 0020 0102000700020500e22f02003f03040000000000
-1140 NAS 0045 01010000
 1160 NAS 0034
 1180 DMS 002d
 1200 NAS 006c 110200ffff1302000a00150200ffff1702000a0019020001001d0200ffff1f0200ffff2102000a00230200ffff250200280027020014002902003c002a020003052c020028002e04000000a0403004000000803f3204000000803f34020028003602003c003702000305
@@ -88,8 +84,7 @@ const PROVISION_SPEC: &str = r#"0 DMS 0003 12010001
 1240 NAS 0070 0108000000000000000000
 1260 NAS 0003 100100011301000014010001150100011701000118010001190100011a0100011e0100011f0100012201000024010001270100012c01000130010001380100014c0100014d010001
 1280 NAS 0075 01010001
-1300 NAS 00cc
-1320 WDS 00a2 100800040000000100000011010001"#;
+1300 NAS 00cc"#;
 
 /// Name the QMI step that failed, so a timeout says which service was
 /// silent rather than only that some call timed out.
@@ -181,14 +176,40 @@ fn ipa_program(mut data: [u32; 6]) -> io::Result<[u32; 6]> {
 /// that carries the mux's traffic to the interface the call dialed. Without
 /// the mapping the driver has no netdev to deliver the mux's data to, and the
 /// call the modem reports never carries a packet.
-fn ipa_channel(ifname: &str) {
+///
+/// AERA treats a refusal from op 5 as fatal (runtime.cpp:321-326 throws):
+/// a silently missing mux mapping is exactly the "UL works, DL=0" symptom.
+/// Op 6/7 tolerate EINVAL ("already programmed"), matching AERA's handler.
+fn ipa_channel(ifname: &str) -> io::Result<()> {
     match ipa_program([6, 0x1e, 0, 0, 0, 0]) {
-        Ok(words) => eprintln!("cellular: IPA aggregation took {words:?}"),
-        Err(e) => eprintln!("cellular: IPA aggregation: {e}"),
+        Ok(words) => {
+            eprintln!("cellular: IPA aggregation took {words:?}");
+            let _ = skyward_sys::kmsg(&format!("cellular: IPA aggregation took {words:?}"));
+        }
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+            eprintln!("cellular: IPA aggregation already programmed");
+            let _ = skyward_sys::kmsg("cellular: IPA aggregation already programmed");
+        }
+        Err(e) => {
+            eprintln!("cellular: IPA aggregation: {e}");
+            let _ = skyward_sys::kmsg(&format!("cellular: IPA aggregation: {e}"));
+            return Err(e);
+        }
     }
     match ipa_program([7, 0x3e, 16384, 32, 0, 0]) {
-        Ok(words) => eprintln!("cellular: IPA formats took {words:?}"),
-        Err(e) => eprintln!("cellular: IPA formats: {e}"),
+        Ok(words) => {
+            eprintln!("cellular: IPA formats took {words:?}");
+            let _ = skyward_sys::kmsg(&format!("cellular: IPA formats took {words:?}"));
+        }
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+            eprintln!("cellular: IPA formats already programmed");
+            let _ = skyward_sys::kmsg("cellular: IPA formats already programmed");
+        }
+        Err(e) => {
+            eprintln!("cellular: IPA formats: {e}");
+            let _ = skyward_sys::kmsg(&format!("cellular: IPA formats: {e}"));
+            return Err(e);
+        }
     }
     let mut mux = [0u32; 6];
     mux[0] = 5;
@@ -200,10 +221,17 @@ fn ipa_channel(ifname: &str) {
     for (i, chunk) in bytes.chunks_exact(4).enumerate() {
         mux[2 + i] = u32::from_le_bytes(chunk.try_into().expect("4 bytes"));
     }
-    if let Err(e) = ipa_program(mux) {
-        eprintln!("cellular: IPA mux map: {e}");
-    } else {
-        eprintln!("cellular: IPA mux map for {ifname} took");
+    match ipa_program(mux) {
+        Ok(_) => {
+            eprintln!("cellular: IPA mux map for {ifname} took");
+            let _ = skyward_sys::kmsg(&format!("cellular: IPA mux map for {ifname} took"));
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("cellular: IPA mux map: {e}");
+            let _ = skyward_sys::kmsg(&format!("cellular: IPA mux map FAILED: {e}"));
+            Err(e)
+        }
     }
 }
 
@@ -749,21 +777,37 @@ impl Modem {
                 eprintln!("cellular: {e}");
             }
         }
-        // The IPA driver reports the endpoint the bind rides on; the system
-        // RIL's own 0x00a2 uses 1 on this device, so that is the fallback.
-        let endpoint = ipa(IPA_REPORT).map(|d| d[1]).unwrap_or(1);
-        eprintln!("cellular: data path endpoint {endpoint}");
+        // The IPA driver reports the endpoint the bind rides on. AERA uses
+        // the hardcoded values 1/2/20 and only logs the query result
+        // (session.cpp:886 vs 894): this device's RIL always sends
+        // endpoint=1, pipes 2/20, and a query mismatch would mean the
+        // wrong mux binding. The query is kept for the log only.
+        let query = ipa(IPA_REPORT).map(|d| d[1]).unwrap_or(1);
+        let endpoint = 1u32;
+        eprintln!("cellular: data path endpoint {endpoint} (query said {query})");
+        let _ = skyward_sys::kmsg(&format!("cellular: data path endpoint {endpoint} (query said {query})"));
         // The hardware data port and the QMAP format are what the system RIL
         // sets up once per boot; without them the endpoint bind is refused
-        // and the dial answers QMI_ERR_70.
-        let pipes = ipa(IPA_PIPES).unwrap_or([IPA_PIPES, 2, 20, 0, 0, 0]);
+        // and the dial answers QMI_ERR_70. AERA hardcodes 2/20.
+        let pipes = [0u32, 2, 20, 0, 0, 0];
+        let _ = ipa(IPA_PIPES); // log-only, same as AERA
         self.open_data_port(endpoint, pipes[1], pipes[2])?;
         self.negotiate_qmap(endpoint)?;
-        // The path bind is what the dial needs; a refusal is not fatal by
-        // itself — the dial's own answer is the signal to read.
-        if let Err(e) = self.data_path(endpoint) {
+        // Bind the data subscription after the data port and QMAP format
+        // are set, the order AERA's DataPath uses (session.cpp:932): the
+        // subscription bind selects which SIM application the call rides,
+        // and doing it before the port/format are ready changes how the
+        // modem wires the bearer.
+        if let Err(e) = self.bind_subscription(1) {
             eprintln!("cellular: {e}");
+            let _ = skyward_sys::kmsg(&format!("cellular: {e}"));
         }
+        // The path bind (WDS 0x00a2) is what ties this call to the IPA
+        // endpoint and mux the data channel is programmed for. AERA's
+        // DataPath (session.cpp:932-935) treats a refusal as fatal — without
+        // the bind the modem does not know which mux or endpoint to send
+        // downlink on, and the call reports connected while carrying nothing.
+        self.data_path(endpoint)?;
 
         // WDS StartNetworkInterface (0x0020) with the card's own APN (TLV
         // 0x14) and IPv4 (0x19), which is how the system's RIL and the
@@ -777,6 +821,10 @@ impl Modem {
         let mut c = Client::new(&self.sock);
         let body = c.request(self.wds, 0x0020, &content, REPLY).map_err(|e| wrap(e, "WDS StartNetworkInterface"))?;
         eprintln!("cellular: WDS 0x20 StartNetwork reply body={}", hex::encode(&body));
+        let _ = skyward_sys::kmsg(&format!(
+            "cellular: WDS 0x20 StartNetwork reply body={}",
+            hex::encode(&body)
+        ));
         if !qmi::result_ok(&body) {
             // The modem names why in its own TLVs, not in the result code;
             // when it leaves them out, that absence is the finding.
@@ -784,11 +832,13 @@ impl Modem {
             let _ = skyward_sys::kmsg(&format!("cellular: the data call was refused: {reason}"));
             return Err(refused(&format!("the modem refused the data call: {reason}"), &body));
         }
-        // The call is up; make or find the rmnet interface it rides on.
-        let ifname = self.create_interface()?;
-        // Program the IPA data channel for the mux the call bound, so the
-        // driver has a netdev to deliver the mux's data to.
-        ipa_channel(&ifname);
+        // The call is up. The rmnet interface is made in `address`, once the
+        // session reports connected and the modem's settings are in hand:
+        // AERA's working dial creates the link only after 0x22==2 and the
+        // settings, and a link made before the session connects is up while
+        // the modem has no endpoint to send to. The name is decided here so
+        // the caller has it for the log.
+        let ifname = self.interface().unwrap_or_else(|| "rmnet_aera".to_string());
         Ok(ifname)
     }
 
@@ -812,25 +862,25 @@ impl Modem {
         if let Some(name) = self.interface() {
             return Ok(name);
         }
-        // The link this dial makes is named for the recovery, and the name has
-        // to stay distinct: `rmnet_aera` is the mobile data daemon's own, and
-        // a link made under that name here would be the one the daemon holds
-        // — this dial could then delete or reconfigure it from under it.
-        let name = "rmnet_skyward";
+        // The link name matches AERA's own (`rmnet_aera`): the IPA driver's
+        // mux registration and QMAP header are keyed on the name, and the
+        // working downlink on this device rides that exact name. The mobile
+        // data daemon is not present in this recovery, so there is no
+        // conflict to avoid.
+        let name = "rmnet_aera";
         let parent = ipa_link()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no rmnet_ipa link to carry the data"))?;
-        // The stock kernel's rmnet vendor patch refuses the child link while
-        // the IPA parent is UP, which is how the boot leaves it. AERA creates
-        // the child with the parent down and brings the parent up afterwards,
-        // so take the parent down for the create and restore it either way.
-        if let Err(e) = iface::set_up(parent, false) {
+        // AERA leaves the parent UP for the whole create, and so does the
+        // xuanyuan port: taking `rmnet_ipa0` down for the child to be made under
+        // it tears the IPA data path the boot set up — the pipes it opened for
+        // the downlink are gone when it comes back up, and re-programming the
+        // aggregation and the mux does not put them back. Make the child while
+        // the parent is up, the way both working dials do.
+        if let Err(e) = iface::set_up(parent, true) {
             eprintln!("cellular: {e}");
         }
         let created = iface::create_rmnet_link(name, parent)
             .map_err(|e| io::Error::other(format!("create {name}: {e:#}")));
-        if let Err(e) = iface::set_up(parent, true) {
-            eprintln!("cellular: {e}");
-        }
         created.map(|_| name.to_string())
     }
 
@@ -952,6 +1002,10 @@ impl Modem {
         tlv(&mut content, 0x11, &[MUX_ID]);
         let body = c.request(self.wds, 0x00a2, &content, REPLY).map_err(|e| wrap(e, "WDS BindMuxDataPort"))?;
         eprintln!("cellular: WDS 0x00a2 BindMuxDataPort reply body={}", hex::encode(&body));
+        let _ = skyward_sys::kmsg(&format!(
+            "cellular: WDS 0x00a2 BindMuxDataPort reply body={}",
+            hex::encode(&body)
+        ));
         if !qmi::result_ok(&body) {
             return Err(refused("the modem refused the data path", &body));
         }
@@ -959,7 +1013,45 @@ impl Modem {
         let family = [0x01, 0x01, 0x00, 0x04];
         let body = c.request(self.wds, 0x004d, &family, REPLY).map_err(|e| wrap(e, "WDS SetIPFamily"))?;
         eprintln!("cellular: WDS 0x004d SetIPFamily reply body={}", hex::encode(&body));
+        let _ = skyward_sys::kmsg(&format!(
+            "cellular: WDS 0x004d SetIPFamily reply body={}",
+            hex::encode(&body)
+        ));
         if qmi::result_ok(&body) { Ok(()) } else { Err(refused("the modem refused the IP family", &body)) }
+    }
+
+    /// Read the modem's own packet counters, the evidence of whether the
+    /// uplink the AP sent ever arrived and whether the modem tried to answer.
+    ///
+    /// WDS GetPacketStatistics (0x0025): TLV 0x01 is a u32 mask naming the
+    /// counters wanted; the reply carries one TLV per counter. The raw reply
+    /// is logged so the fields can be read off later — the mask 0xff asks
+    /// for the basic TX/RX packet and byte counts.
+    pub fn wds_stats(&self) {
+        let mut c = Client::new(&self.sock);
+        let mut content = Vec::new();
+        tlv(&mut content, 0x01, &0xffu32.to_le_bytes());
+        match c.request(self.wds, 0x0025, &content, REPLY) {
+            Ok(body) => {
+                eprintln!("cellular: WDS 0x25 stats reply body={}", hex::encode(&body));
+                let _ = skyward_sys::kmsg(&format!(
+                    "cellular: WDS 0x25 stats body={}",
+                    hex::encode(&body)
+                ));
+                for (t, v) in qmi::tlvs(&body) {
+                    eprintln!("cellular: WDS 0x25 TLV 0x{t:02x} len={} value={}", v.len(), hex::encode(&v));
+                    let _ = skyward_sys::kmsg(&format!(
+                        "cellular: WDS 0x25 TLV 0x{t:02x} len={} value={}",
+                        v.len(),
+                        hex::encode(&v)
+                    ));
+                }
+            }
+            Err(e) => {
+                eprintln!("cellular: WDS 0x25 stats: {e}");
+                let _ = skyward_sys::kmsg(&format!("cellular: WDS 0x25 stats: {e}"));
+            }
+        }
     }
 
     /// Wait until the data session the modem is building reports connected.
@@ -1014,7 +1106,7 @@ impl Modem {
     ///
     /// Both families, when the call has both: each gets its own address and
     /// router, and the DNS of both goes to the file the resolvers read.
-    pub fn address(&self, ifname: &str) -> io::Result<()> {
+    pub fn address(&self) -> io::Result<String> {
         // The call is accepted before its session is connected; the address
         // and the data path come up a moment later. Wait for connected first,
         // so GetCurrentSettings has something to report.
@@ -1028,41 +1120,100 @@ impl Modem {
         content.extend_from_slice(&4u16.to_le_bytes());
         content.extend_from_slice(&0x2310u32.to_le_bytes());
         let body = c.request(self.wds, 0x002D, &content, REPLY).map_err(|e| wrap(e, "WDS GetCurrentSettings"))?;
+        eprintln!("cellular: WDS 0x2D GetCurrentSettings reply body={}", hex::encode(&body));
+        for (t, v) in qmi::tlvs(&body) {
+            eprintln!("cellular: WDS 0x2D TLV 0x{t:02x} len={} value={}", v.len(), hex::encode(&v));
+        }
         if !qmi::result_ok(&body) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no settings from the modem"));
         }
         let s = parse_settings(&body)?;
         let any = |e: anyhow::Error| io::Error::other(e.to_string());
-        iface::set_up(ifname, true).map_err(any)?;
 
-        // The route keeps WiFi's: at rt_metric 601 (the metric plus one)
-        // cellular loses to the WiFi link's own default route, so dialing
-        // does not take the traffic the WLAN was carrying — nor its DNS,
-        // which the WLAN keeps in a file of its own.
-        if let (Some(addr), Some(mask), Some(router)) = (s.addr4, s.mask4, s.route4) {
-            iface::configure_metric(ifname, addr, mask, Some(router), 601).map_err(any)?;
+        // The rmnet link is made now that the session is connected and the
+        // modem's settings are in hand, the order AERA's working dial uses
+        // (CreateLink at session.cpp:1114, after 0x22==2 and 0x2d). A link
+        // made while the call is still being accepted has no endpoint to
+        // carry it, and the ingress side never learns where to deliver.
+        let ifname = self.create_interface()?;
+        // AERA takes the parent up again immediately before the IPA
+        // programming (session.cpp:1115) — a parent that went down in
+        // between takes the IPA pipes with it, and re-programming the
+        // aggregation and the mux does not bring them back.
+        let parent = ipa_link()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no rmnet_ipa link to carry the data"))?;
+        iface::set_up(parent, true).map_err(any)?;
+        // The child carries the modem's own frame size, the way AERA sets it
+        // ("link set <if> mtu <mtu> up" at session.cpp:1116): a child left at
+        // the kernel's default MTU is not what the call reports.
+        iface::set_mtu(&ifname, s.mtu).map_err(any)?;
+        iface::set_up(&ifname, true).map_err(any)?;
+
+        // The address goes on the link before the data channel is programmed,
+        // the order AERA's working dial uses (addr → IPA → route).
+        if let (Some(addr), Some(mask)) = (s.addr4, s.mask4) {
+            iface::configure_metric(&ifname, addr, mask, None, 601).map_err(any)?;
+        }
+        // Program the IPA data channel for the mux the call bound, so the
+        // driver has a netdev to deliver the mux's data to. This waits until
+        // the session is connected and the address is on the link, the order
+        // AERA's working dial and the xuanyuan port both use: programmed
+        // before the session connects, the ingress (downlink) side ends up
+        // with no pipe to deliver to and the call never carries a packet back.
+        ipa_channel(&ifname)?;
+        // The route comes after the IPA programming, the way AERA adds it
+        // (session.cpp:1127). The metric is AERA's own 30000, which loses to
+        // the WiFi link's default route the same way 601 does: dialing does
+        // not take the traffic the WLAN was carrying.
+        if let Some(router) = s.route4 {
+            iface::add_default_route(&ifname, router, 30000).map_err(any)?;
         }
         // IPv6 lives in rtnetlink, which the ioctl above does not speak.
         if let (Some(addr), Some(router)) = (s.addr6, s.route6) {
-            iface::add_ipv6(ifname, addr, s.prefix6).map_err(any)?;
-            iface::add_ipv6_route(ifname, router, 600).map_err(any)?;
+            iface::add_ipv6(&ifname, addr, s.prefix6).map_err(any)?;
+            iface::add_ipv6_route(&ifname, router, 600).map_err(any)?;
         }
         if s.addr4.is_none() && s.addr6.is_none() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "the modem named no address"));
         }
 
+        // Read the modem's own packet counters now that the data path is
+        // programmed: the evidence of whether the uplink the AP is about to
+        // send will reach the modem, and whether the modem has anything to
+        // send back. Logged to kmsg so the dmesg carries it.
+        self.wds_stats();
+
+        // AERA's Dns() (session.cpp:203-211) deletes any residual default
+        // route through a carrier-down wlan0: its metric beats the cellular
+        // one, so outbound traffic would ride a dead link and the replies
+        // never come back — the same "UL works, DL=0" symptom.
+        let wlan_carrier = std::fs::read_to_string("/sys/class/net/wlan0/carrier")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if wlan_carrier != "1" {
+            let _ = std::process::Command::new("ip")
+                .args(["route", "del", "default", "dev", "wlan0"])
+                .output();
+        }
         // The DNS the modem reports goes where the recovery's resolvers
         // look for a link's own: under [`skyward_sys::RUN`], which is where
         // the pages read `cellular-dns` from, and beside the WLAN's file
-        // rather than over it.
+        // rather than over it. AERA also writes `/etc/resolv.conf`, and the
+        // system's stub resolver reads that one, so both are written.
         let mut text = String::new();
         for ip in &s.dns {
             text.push_str(&ip.to_string());
             text.push('\n');
         }
         let _ = std::fs::create_dir_all(skyward_sys::RUN);
-        let _ = std::fs::write(std::path::Path::new(skyward_sys::RUN).join("cellular-dns"), text);
-        Ok(())
+        let _ = std::fs::write(std::path::Path::new(skyward_sys::RUN).join("cellular-dns"), text.clone());
+        // AERA writes the same DNS to /etc/resolv.conf (session.cpp Dns()).
+        let mut resolv = String::new();
+        for ip in &s.dns {
+            resolv.push_str(&format!("nameserver {ip}\n"));
+        }
+        let _ = std::fs::write("/etc/resolv.conf", &resolv);
+        Ok(ifname)
     }
 
     /// Replay the modem's own pre-dial QMI bring-up, verbatim.
@@ -1144,6 +1295,19 @@ struct Settings {
     prefix6: u8,
     route6: Option<std::net::Ipv6Addr>,
     dns: Vec<std::net::IpAddr>,
+    /// The frame size the call carries, as the modem said it.
+    mtu: u32,
+}
+
+/// One of the modem's IPv4 fields: it carries the address as the u32 the
+/// modem holds, little-endian, so the octet that comes first is the last of
+/// the address. That is settled by the reply's own MTU field, which comes as
+/// `dc050000` for 1500; read the other way it is 3,676,541,440. Read straight
+/// across, the mask this call returns becomes 248.255.255.255 instead of
+/// 255.255.255.248, and the address a public-looking one a carrier never
+/// hands out.
+fn field4(v: &[u8]) -> std::net::Ipv4Addr {
+    std::net::Ipv4Addr::from(u32::from_le_bytes(v[..4].try_into().unwrap()))
 }
 
 /// Pull the addresses, routers and DNS out of a WDS settings reply, both
@@ -1158,16 +1322,18 @@ fn parse_settings(body: &[u8]) -> io::Result<Settings> {
         prefix6: 64,
         route6: None,
         dns: Vec::new(),
+        mtu: 1500,
     };
     for (t, v) in qmi::tlvs(body) {
         match t {
             // IPv4: four octets in the order the wire carries them. The
             // mask is 0x21, which the modem that supplies 0x1F is not.
-            0x1E if v.len() >= 4 => s.addr4 = Some(std::net::Ipv4Addr::new(v[0], v[1], v[2], v[3])),
-            0x20 if v.len() >= 4 => s.route4 = Some(std::net::Ipv4Addr::new(v[0], v[1], v[2], v[3])),
-            0x21 if v.len() >= 4 => s.mask4 = Some(std::net::Ipv4Addr::new(v[0], v[1], v[2], v[3])),
-            0x1F if v.len() >= 4 && s.mask4.is_none() => s.mask4 = Some(std::net::Ipv4Addr::new(v[0], v[1], v[2], v[3])),
-            0x15 if v.len() >= 4 => s.dns.push(std::net::IpAddr::V4(std::net::Ipv4Addr::new(v[0], v[1], v[2], v[3]))),
+            0x1E if v.len() >= 4 => s.addr4 = Some(field4(&v)),
+            0x20 if v.len() >= 4 => s.route4 = Some(field4(&v)),
+            0x21 if v.len() >= 4 => s.mask4 = Some(field4(&v)),
+            0x1F if v.len() >= 4 && s.mask4.is_none() => s.mask4 = Some(field4(&v)),
+            0x15 if v.len() >= 4 => s.dns.push(std::net::IpAddr::V4(field4(&v))),
+            0x16 if v.len() >= 4 => s.dns.push(std::net::IpAddr::V4(field4(&v))),
             // IPv6: sixteen octets, and for the address and the router a
             // prefix length after them.
             0x25 if v.len() >= 16 => {
@@ -1178,6 +1344,14 @@ fn parse_settings(body: &[u8]) -> io::Result<Settings> {
             }
             0x26 if v.len() >= 16 => s.route6 = Some(octets16(&v[..16])?),
             0x27 if v.len() >= 16 => s.dns.push(std::net::IpAddr::V6(octets16(&v[..16])?)),
+            // The MTU the call carries, the same little-endian u32 the
+            // address fields use.
+            0x29 if v.len() >= 4 => {
+                let mtu = u32::from_le_bytes(v[..4].try_into().expect("4 bytes"));
+                if (576..=9000).contains(&mtu) {
+                    s.mtu = mtu;
+                }
+            }
             _ => {}
         }
     }
@@ -1432,6 +1606,11 @@ pub fn connect(apn: &str, pin: Option<&str>) -> io::Result<String> {
             }
         }
     }
+    // The pre-dial bring-up replays the system RIL's own QMI: without it
+    // the modem's QMI services never register. The early WDS 0x00a2 and
+    // the dual subscription binds are left out — the dial below does its
+    // own bind, and those extra messages leave the modem's mux/endpoint
+    // state in a shape AERA's dial never produces.
     modem.provision();
 
     // The card's application needs a moment after its EF reads.
@@ -1518,15 +1697,9 @@ pub fn connect(apn: &str, pin: Option<&str>) -> io::Result<String> {
         }
     }
 
-    // Bind the data subscription the call is for; the WDS default (0xff)
-    // does not select the SIM application that was activated.
-    if let Err(e) = modem.bind_subscription(1) {
-        let _ = skyward_sys::kmsg(&format!("cellular: {e}"));
-    }
-
     let _ = skyward_sys::kmsg(&format!("cellular: dialing the {apn} call"));
-    let ifname = modem.dial(&apn, sim)?;
+    let _ = modem.dial(&apn, sim)?;
+    let ifname = modem.address()?;
     let _ = skyward_sys::kmsg(&format!("cellular: dialed, interface {ifname}"));
-    modem.address(&ifname)?;
     Ok(ifname)
 }

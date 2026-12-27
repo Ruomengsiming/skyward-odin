@@ -144,12 +144,149 @@ pub fn configure_metric(
     ioctl(&fd, libc::SIOCADDRT as libc::c_int, (&mut route as *mut Route).cast(), &format!("route through {router} on {interface}"))
 }
 
+/// Give the interface its MTU, the frame size it carries. AERA's working dial
+/// sets it from the modem's own settings before the link is taken up, and the
+/// rmnet child left at the default carries less than the call reports.
+pub fn set_mtu(interface: &str, mtu: u32) -> Result<()> {
+    let fd = socket()?;
+    let mut r = request(interface)?;
+    r.ifr_ifru.ifru_mtu = mtu as libc::c_int;
+    ioctl(&fd, libc::SIOCSIFMTU as libc::c_int, (&mut r as *mut libc::ifreq).cast(), &format!("give {interface} the MTU {mtu}"))
+}
+
+/// Add the default route through `router` on `interface`, carrying
+/// `rt_metric` the way [`configure_metric`] carries it.
+pub fn add_default_route(interface: &str, router: Ipv4Addr, rt_metric: libc::c_short) -> Result<()> {
+    let fd = socket()?;
+    let mut name: Vec<libc::c_char> = interface.bytes().map(|b| b as libc::c_char).chain([0]).collect();
+    let mut route = Route {
+        pad1: 0,
+        dst: sockaddr(Ipv4Addr::UNSPECIFIED),
+        gateway: sockaddr(router),
+        genmask: sockaddr(Ipv4Addr::UNSPECIFIED),
+        flags: RTF_UP | RTF_GATEWAY,
+        pad2: 0,
+        pad3: 0,
+        pad4: std::ptr::null_mut(),
+        metric: rt_metric,
+        dev: name.as_mut_ptr(),
+        mtu: 0,
+        window: 0,
+        irtt: 0,
+    };
+    // A default route left from an earlier dial goes first; the kernel keeps
+    // only one.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCDELRT as libc::c_int, (&mut route as *mut Route).cast::<libc::c_void>()) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::ESRCH) {
+            return Err(e).with_context(|| format!("take away the default route through {interface}"));
+        }
+    }
+    ioctl(&fd, libc::SIOCADDRT as libc::c_int, (&mut route as *mut Route).cast(), &format!("route through {router} on {interface}"))
+}
+
 /// Take the interface's address away, and the routes through it with it.
 pub fn unconfigure(interface: &str) -> Result<()> {
     let fd = socket()?;
     let mut r = request(interface)?;
     r.ifr_ifru.ifru_addr = sockaddr(Ipv4Addr::UNSPECIFIED);
     ioctl(&fd, libc::SIOCSIFADDR as libc::c_int, (&mut r as *mut libc::ifreq).cast(), &format!("take the address of {interface} away"))
+}
+
+/// Turn on the interface's `rx-gro-hw` feature, the IPA driver's
+/// coalescing path.
+///
+/// The rmnet-IPA driver's `handle3_ingress_format` only tells the modem
+/// which pipe to send downlink data on when the coalescing bit is set on
+/// the netdev (`NETIF_F_GRO_HW`), or when the low-latency pipes are up:
+/// `ipa_send_wan_pipe_ind_to_modem` reads `ingress_eps_mask`'s `COALS` and
+/// `LOW_LAT` bits and sends the QMI endpoint-descriptor only if one of
+/// them is set. The driver adds `NETIF_F_GRO_HW` to `hw_features` after
+/// registering the netdev but never to `features`, so nothing turns it on
+/// and the modem is left with no downlink pipe to deliver to — the call
+/// reports connected and uplink works, and nothing ever comes back.
+///
+/// The bit index is this kernel's `NETIF_F_GRO_HW_BIT` in
+/// `linux/netdev_features.h`; the feature words the ethtool ioctl speaks
+/// are asked for rather than assumed, so a kernel with a different count
+/// still reaches the right bit.
+pub fn enable_gro_hw(interface: &str) -> Result<()> {
+    const SIOCETHTOOL: libc::c_ulong = 0x8946;
+    const ETHTOOL_GFEATURES: u32 = 0x3a;
+    const ETHTOOL_SFEATURES: u32 = 0x3b;
+    const NETIF_F_GRO_HW_BIT: u32 = 55;
+    const NETIF_F_RXCSUM_BIT: u32 = 40;
+
+    let fd = socket()?;
+    let mut r = request(interface)?;
+
+    // Ask the kernel how many 32-bit words of features it carries. The
+    // request names a capacity; the reply's own `size` is the real count.
+    // Each word of the reply is a 16-byte {available, requested, active,
+    // never_changed} block.
+    let mut gbuf = vec![0u8; 8 + 16 * 16];
+    gbuf[0..4].copy_from_slice(&ETHTOOL_GFEATURES.to_ne_bytes());
+    gbuf[4..8].copy_from_slice(&16u32.to_ne_bytes());
+    r.ifr_ifru.ifru_data = gbuf.as_mut_ptr().cast();
+    ioctl(&fd, SIOCETHTOOL as libc::c_int, (&mut r as *mut libc::ifreq).cast(), &format!("read the features of {interface}"))?;
+    let words = u32::from_ne_bytes(gbuf[4..8].try_into().expect("4 bytes")) as usize;
+
+    let word = (NETIF_F_GRO_HW_BIT / 32) as usize;
+    let bit = NETIF_F_GRO_HW_BIT % 32;
+    ensure!(word < words, "{interface} has no hardware receive offload to turn on");
+
+    // Report what the kernel says about the feature: whether it is
+    // available to set at all, and whether it can be changed.
+    let at = 8 + word * 16;
+    let available = u32::from_ne_bytes(gbuf[at..at + 4].try_into().expect("4 bytes"));
+    let never_changed = u32::from_ne_bytes(gbuf[at + 12..at + 16].try_into().expect("4 bytes"));
+    let _ = eprintln!(
+        "cellular: ethtool {interface} word{word} avail={available:#010x} never={never_changed:#010x} gro_hw_bit={bit}"
+    );
+
+    // Set the bit in the word that holds it: each word of the request is
+    // an 8-byte {valid, requested} pair, and the bits outside `valid` are
+    // left as they are. GRO_HW and RXCSUM go together: the kernel's
+    // netdev_fix_features adds RXCSUM when GRO_HW is set, and a wanted set
+    // that names only one may be refused.
+    let mut sbuf = vec![0u8; 8 + words * 8];
+    sbuf[0..4].copy_from_slice(&ETHTOOL_SFEATURES.to_ne_bytes());
+    sbuf[4..8].copy_from_slice(&(words as u32).to_ne_bytes());
+    let mask = (1u32 << bit) | (1u32 << (NETIF_F_RXCSUM_BIT % 32));
+    let at = 8 + word * 8;
+    sbuf[at..at + 4].copy_from_slice(&mask.to_ne_bytes());
+    sbuf[at + 4..at + 8].copy_from_slice(&mask.to_ne_bytes());
+    r.ifr_ifru.ifru_data = sbuf.as_mut_ptr().cast();
+    ioctl(&fd, SIOCETHTOOL as libc::c_int, (&mut r as *mut libc::ifreq).cast(), &format!("turn on the hardware receive offload of {interface}"))
+}
+
+/// Read whether the interface's `rx-gro-hw` feature is active.
+///
+/// Returns `Ok(true)` when the bit is in the kernel's *active* feature set
+/// (word 2 of each 16-byte [`ETHTOOL_GFEATURES`] block), `Ok(false)` when
+/// it is not, and `Err` when the kernel will not say.
+pub fn gro_hw_active(interface: &str) -> Result<bool> {
+    const SIOCETHTOOL: libc::c_ulong = 0x8946;
+    const ETHTOOL_GFEATURES: u32 = 0x3a;
+    const NETIF_F_GRO_HW_BIT: u32 = 55;
+
+    let fd = socket()?;
+    let mut r = request(interface)?;
+    let mut gbuf = vec![0u8; 8 + 16 * 16];
+    gbuf[0..4].copy_from_slice(&ETHTOOL_GFEATURES.to_ne_bytes());
+    gbuf[4..8].copy_from_slice(&16u32.to_ne_bytes());
+    r.ifr_ifru.ifru_data = gbuf.as_mut_ptr().cast();
+    ioctl(&fd, SIOCETHTOOL as libc::c_int, (&mut r as *mut libc::ifreq).cast(), &format!("read the features of {interface}"))?;
+    let words = u32::from_ne_bytes(gbuf[4..8].try_into().expect("4 bytes")) as usize;
+    let word = (NETIF_F_GRO_HW_BIT / 32) as usize;
+    let bit = NETIF_F_GRO_HW_BIT % 32;
+    if word >= words {
+        return Ok(false);
+    }
+    // Each 16-byte block: {available(4), requested(4), active(4), never_changed(4)}.
+    let at = 8 + word * 16;
+    let active = u32::from_ne_bytes(gbuf[at + 8..at + 12].try_into().expect("4 bytes"));
+    Ok(active & (1u32 << bit) != 0)
 }
 
 // The ioctl above is all IPv4: the kernel keeps IPv6 addresses and routes
