@@ -86,7 +86,29 @@ IPA 自动上电、provider 自动启动、空 APN 解析为 `ctnet`、`rmnet_ae
 | p9 | **`IFLA_LINKINFO` 2→18** | `rmnet_skyward` 建成 ✅ |
 | p10 | 建链后 `WDS 0x22` 轮询 + `0x2d` mask `0x2310` | `0x22` 20s 内不 connected |
 | p11 | 加诊断（打 `0x00a2/0x4d/0x20` 响应、`0x22` 状态） | 三个 QMI 全成功，会话仍不连 |
-| p12 | 建链后加 **IPA op 6/7/5** | **已刷入，待测** |
+| p12 | 建链后加 **IPA op 6/7/5** | 已测：`0x00a2/0x4d/0x20` 全 SUCCESS，会话仍不连 |
+| p13 | 同上 + APN 解析 / mode cycle / 更多日志 | 已测：`0x20` SUCCESS（handle `0x90efc1e4`），`0x22` 仍不 connected |
+
+### 2.5 当前停止点（2026-12-27，子代理已取消）
+
+**已确证**：`WDS 0x00a2`（`02040000000000`）、`0x004d`（`02040000000000`）、`0x0020`（`02040000000000`
++ handle TLV 0x01）三笔 QMI 全部 SUCCESS；`rmnet_skyward` 建成（MTU 1500、kind=rmnet）；
+`rmnet_ipa0` 建链后 `UP RUNNING`（MTU 9216）。
+
+**未解**：`WDS 0x22` 的 TLV 0x01 始终 ≠ 2（p10 20s、p13 60s 均不 connected），故 `0x2d` 无设置、
+`rmnet_skyward` 保持 `[NO FLAGS]`/down、无地址、rx/tx=0。`toybox ping` 因 `ping_group_range` 被拒，
+未取得真实流量证据。
+
+**已排除**：父链 up/down（p8）；`IFLA_LINKINFO`（p9 已修）；`0x00a2/0x4d/0x20` 报文本身；
+`IPA op 6/7/5` 缺失（p12/p13 已补，不改变结论）。
+
+**下次继续的建议顺序**：
+1. 先确认 p13 二进制与工作树一致（p13 出镜像后又加了日志，未再出镜像）；重新构建并实测一次，
+   确认 `0x22` 的实际状态值与 `ipa_channel` 三个 ioctl 的 errno 是否如预期。
+2. 试 `WDS 0x20` 不带 APN（系统成功那笔 Dial B 形如
+   `16010000 19010004 35010001 39010001 3d010001 3e08…`），与带 APN（TLV 0x14）各测一次。
+3. 若仍不连，怀疑 PS 附着判据未真满足（`NAS 0x24` byte2==1 且 `NAS 0x4d` domain∈{2,3}），
+   回到注册层核查，而不是继续在 WDS 层加报文。
 
 ---
 

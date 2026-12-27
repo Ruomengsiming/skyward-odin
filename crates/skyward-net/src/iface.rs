@@ -171,14 +171,23 @@ const RTPROT_BOOT: u8 = 3;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 const RTN_UNICAST: u8 = 1;
 const RTM_NEWLINK: u16 = 16;
-const IFLA_LINK: u16 = 4;
+const IFLA_LINK: u16 = 5;
 const IFLA_IFNAME: u16 = 3;
-const IFLA_LINKINFO: u16 = 2;
+/// `IFLA_LINKINFO` is 18 in `if_link.h`, not 2. Two is `IFLA_BROADCAST`, a
+/// binary attribute capped at 32 bytes: sending the link-info under that
+/// type makes the kernel measure it against that cap instead of looking up
+/// the kind, so the nested `rmnet` kind is never read. A payload over the cap
+/// is refused with `ERANGE`, one at or under it is refused with `EOPNOTSUPP`
+/// as an unknown link kind.
+const IFLA_LINKINFO: u16 = 18;
 const IFLA_INFO_KIND: u16 = 1;
 const IFLA_INFO_DATA: u16 = 2;
-const IFLA_RMNET_MASTER: u16 = 1;
-const IFLA_RMNET_MUX_ID: u16 = 2;
-const NLA_F_NESTED: u16 = 0x800;
+const IFLA_RMNET_MUX_ID: u16 = 1;
+const IFLA_RMNET_FLAGS: u16 = 2;
+/// `NLA_F_NESTED` is `1 << 15`: the kernel masks it off before matching the
+/// attribute's type, so a wrong value makes the whole `IFLA_LINKINFO` fall
+/// through and the link kind read as unknown (`EOPNOTSUPP`).
+const NLA_F_NESTED: u16 = 0x8000;
 
 /// The kernel's number for `interface`, which rtnetlink asks for by.
 fn ifindex(interface: &str) -> Result<u32> {
@@ -213,7 +222,10 @@ fn rtnetlink(ty: u16, flags: u16, body: &[u8]) -> Result<()> {
     ensure!(sent == msg.len() as isize, "send rtnetlink: {}", std::io::Error::last_os_error());
 
     // The answer is an NLMSG_ERROR: zero when it took the message, else
-    // the negated errno.
+    // the negated errno. The kernel appends an extended acknowledgement to the
+    // same message when it has one to say (every request carries NLM_F_EXCL,
+    // which shares the bit NLM_F_ACK_TLVS uses to request it); the extack's
+    // NLMSGERR_ATTR_MSG holds the reason in the kernel's own words.
     let mut buf = [0u8; 4096];
     // SAFETY: buf is a valid buffer of the size we pass.
     let got = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
@@ -222,7 +234,38 @@ fn rtnetlink(ty: u16, flags: u16, body: &[u8]) -> Result<()> {
     if ty == 2 { // NLMSG_ERROR
         let code = i32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]);
         if code != 0 {
-            bail!("rtnetlink refused: {}", std::io::Error::from_raw_os_error(-code));
+            // Diagnostic: show the whole ACK so the extack attribute bytes are
+            // readable even when the parser below misses them.
+            eprint!("cellular: raw ack ({}B) code {}:", got, code);
+            for b in &buf[..got as usize] {
+                eprint!(" {:02x}", b);
+            }
+            eprintln!();
+            let mut explanation = String::new();
+            // The extack attributes follow the 16-byte header and the
+            // struct nlmsgerr (4-byte error + echoed 16-byte request header).
+            let end = (u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize).min(got as usize);
+            let mut off = 36usize;
+            while off + 4 <= end {
+                let alen = u16::from_ne_bytes([buf[off], buf[off + 1]]) as usize;
+                let atype = u16::from_ne_bytes([buf[off + 2], buf[off + 3]]);
+                if alen < 4 || off + alen > end {
+                    break;
+                }
+                if atype == 1 { // NLMSGERR_ATTR_MSG
+                    explanation = String::from_utf8_lossy(&buf[off + 4..off + alen])
+                        .trim_end_matches('\0')
+                        .to_string();
+                    break;
+                }
+                off += (alen + 3) & !3;
+            }
+            let err = std::io::Error::from_raw_os_error(-code);
+            if explanation.is_empty() {
+                bail!("rtnetlink refused: {err}");
+            } else {
+                bail!("rtnetlink refused: {err} ({explanation})");
+            }
         }
     }
     Ok(())
@@ -275,44 +318,65 @@ pub fn add_ipv6_route(interface: &str, gateway: Ipv6Addr, metric: u32) -> Result
 /// dial makes it itself rather than waiting for the RIL to. The kernel must
 /// have the rmnet link type loaded (see the rmnet_ctl/rmnet_core modules) for
 /// the kernel to take the message.
-pub fn create_rmnet_link(name: &str, parent: &str) -> Result<()> {
-    let parent_index = ifindex(parent)?;
+/// One netlink attribute: its length, its type, its value, then the padding
+/// that keeps the next one on a four-byte boundary.
+///
+/// The kernel's parser steps by `NLA_ALIGN`, so an attribute without that
+/// padding makes everything after it read as a different type — a nested
+/// `IFLA_LINKINFO` then reads as no kind at all and the link is refused with
+/// `EOPNOTSUPP` ("unknown device type").
+fn attr(out: &mut Vec<u8>, ty: u16, value: &[u8]) {
+    out.extend_from_slice(&((4 + value.len()) as u16).to_ne_bytes());
+    out.extend_from_slice(&ty.to_ne_bytes());
+    out.extend_from_slice(value);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+}
+
+/// The rtnetlink message that asks the kernel for an `rmnet` link, with the
+/// mux id and ingress format the driver reads from the link-info data.
+fn link_body(parent_index: u32, name: &str, mux: &[u8], flags: Option<&[u8]>, nested_data: bool) -> Vec<u8> {
     let mut body = Vec::new();
     // struct ifinfomsg: family(1) pad(1) type(2) index(4) flags(4) change(4).
     body.extend_from_slice(&[0u8; 16]);
     body[0] = libc::AF_UNSPEC as u8;
     // IFLA_LINK: the parent's ifindex, the link we hang under.
-    body.extend_from_slice(&8u16.to_ne_bytes());
-    body.extend_from_slice(&IFLA_LINK.to_ne_bytes());
-    body.extend_from_slice(&parent_index.to_ne_bytes());
+    attr(&mut body, IFLA_LINK, &parent_index.to_ne_bytes());
     // IFLA_IFNAME: the new link's name, NUL-terminated.
     let mut a = name.as_bytes().to_vec();
     a.push(0);
-    body.extend_from_slice(&((4 + a.len()) as u16).to_ne_bytes());
-    body.extend_from_slice(&IFLA_IFNAME.to_ne_bytes());
-    body.extend_from_slice(&a);
-    // IFLA_LINKINFO (nested): the link type is "rmnet", and the rmnet driver
-    // reads its own master and mux ids from the data it holds.
+    attr(&mut body, IFLA_IFNAME, &a);
+    // IFLA_LINKINFO (nested): the link type is "rmnet"; the driver reads the
+    // mux id and the ingress format from the data it holds.
     let mut info = Vec::new();
     let mut kind = b"rmnet".to_vec();
     kind.push(0);
-    info.extend_from_slice(&((4 + kind.len()) as u16).to_ne_bytes());
-    info.extend_from_slice(&IFLA_INFO_KIND.to_ne_bytes());
-    info.extend_from_slice(&kind);
+    attr(&mut info, IFLA_INFO_KIND, &kind);
     let mut data = Vec::new();
-    data.extend_from_slice(&6u16.to_ne_bytes());
-    data.extend_from_slice(&IFLA_RMNET_MASTER.to_ne_bytes());
-    data.extend_from_slice(&1u16.to_ne_bytes());
-    data.extend_from_slice(&12u16.to_ne_bytes());
-    data.extend_from_slice(&IFLA_RMNET_MUX_ID.to_ne_bytes());
-    data.extend_from_slice(&0xbc00_0071u32.to_ne_bytes());
-    data.extend_from_slice(&0xffff_ffffu32.to_ne_bytes());
-    info.extend_from_slice(&((4 + data.len()) as u16).to_ne_bytes());
-    info.extend_from_slice(&(IFLA_INFO_DATA | NLA_F_NESTED).to_ne_bytes());
-    info.extend_from_slice(&data);
-    body.extend_from_slice(&((4 + info.len()) as u16).to_ne_bytes());
-    body.extend_from_slice(&(IFLA_LINKINFO | NLA_F_NESTED).to_ne_bytes());
-    body.extend_from_slice(&info);
+    attr(&mut data, IFLA_RMNET_MUX_ID, mux);
+    if let Some(flags) = flags {
+        attr(&mut data, IFLA_RMNET_FLAGS, flags);
+    }
+    let data_type = if nested_data { IFLA_INFO_DATA | NLA_F_NESTED } else { IFLA_INFO_DATA };
+    attr(&mut info, data_type, &data);
+    attr(&mut body, IFLA_LINKINFO | NLA_F_NESTED, &info);
+    body
+}
+
+pub fn create_rmnet_link(name: &str, parent: &str) -> Result<()> {
+    // The netdev outlives the process that made it, so a dial later in the same
+    // boot finds the one the first made. Asking the kernel for it again is
+    // refused with EEXIST, which is the link being there and not a failure.
+    if ifindex(name).is_ok() {
+        eprintln!("cellular: the rmnet link {name} is already there");
+        return Ok(());
+    }
+    let parent_index = ifindex(parent)?;
+    let mut flags = Vec::new();
+    flags.extend_from_slice(&0xbc00_0071u32.to_ne_bytes());
+    flags.extend_from_slice(&0xffff_ffffu32.to_ne_bytes());
+    let body = link_body(parent_index, name, &1u16.to_ne_bytes(), Some(flags.as_slice()), true);
     rtnetlink(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &body)
         .with_context(|| format!("create the rmnet link {name} under {parent}"))
 }

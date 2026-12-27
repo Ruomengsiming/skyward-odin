@@ -184,7 +184,7 @@ ready_hardware_service = "android.hardware.gatekeeper@1.0::IGatekeeper/default"
 # is owned by the external provider program that a program below starts,
 # and that provider refuses to take over a modem someone else started.
 [modem]
-reprobe = ["soc:qcom,ipa_fws"]
+reprobe = ["soc:qcom,ipa_fws", "4080000.qcom,mss"]
 # Start the vendor rmt_storage and tftp_server. They are the recovery's
 # share of the modem's userspace, and without them the modem cannot reach
 # its EFS and its QMI services never register.
@@ -312,17 +312,8 @@ user = "root"
 groups = ["root"]
 ready_hardware_service = "android.hardware.boot@1.1::IBootControl/default"
 
-# AERA's mobile data provider, which owns the modem: nothing above brings
-# it up, so the provider's own bring-up is the only one. Its daemon reads
-# ro.aera.boot as it starts and returns at once unless that reads 1, so the
-# launcher sets it through init's property service and then becomes the
-# daemon. Written last so that it starts after every program above and the
-# waits for their readiness, by which time the property service has been
-# taking Skyward's writes for the whole boot (ctl.start and logd.ready,
-# before any of these programs starts). ready_property cannot order it:
-# that names a property the program sets once it is ready, not one it waits
-# for.
-[[service]]
-path = "/system/bin/aera-cellular-launch.sh"
-user = "root"
-groups = ["root"]
+# The AERA provider's modem ownership is off for the portable test: the
+# recovery brings the modem up itself (the reprobe above lists the modem
+# subsystem, which opens /dev/subsys_modem and holds the reference) and
+# dials with its own QMI path. Put this service back to return to the
+# provider route.

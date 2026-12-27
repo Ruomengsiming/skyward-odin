@@ -30,6 +30,8 @@ pub mod service {
     pub const DMS: u16 = 0x02;
     pub const NAS: u16 = 0x03;
     pub const UIM: u16 = 0x0b;
+    pub const WDA: u16 = 0x1a;
+    pub const DPM: u16 = 0x2f;
 }
 
 /// The QRTR nameserver listens here, not on port 0.
@@ -265,6 +267,7 @@ impl<'a> Client<'a> {
         msg_id: u16,
         content: &[u8],
         timeout: Duration,
+        only_reply: bool,
     ) -> io::Result<Vec<u8>> {
         self.tx = self.tx.wrapping_add(1);
         let tx = self.tx;
@@ -294,6 +297,16 @@ impl<'a> Client<'a> {
             if n < 7 {
                 continue;
             }
+            if only_reply {
+                // The port also carries the service's own indications (type 0x04)
+                // and late replies to earlier transactions; neither is this
+                // request's answer, so keep waiting for the one that is.
+                let r_type = rbuf[0];
+                let r_tx = u16::from_le_bytes([rbuf[1], rbuf[2]]);
+                if r_type != 0x02 || r_tx != tx {
+                    continue;
+                }
+            }
             return Ok(rbuf[..n].to_vec());
         }
     }
@@ -304,7 +317,7 @@ impl<'a> Client<'a> {
     /// every byte the modem sent, so a malformed or unexpected reply can be
     /// decoded by hand instead of being swallowed by [`Client::request`].
     pub fn raw(&mut self, ep: Endpoint, msg_id: u16, content: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
-        self.request_raw(ep, msg_id, content, timeout)
+        self.request_raw(ep, msg_id, content, timeout, false)
     }
 
     /// Send a QMI request and wait for the reply with the same tx id.
@@ -320,15 +333,12 @@ impl<'a> Client<'a> {
         content: &[u8],
         timeout: Duration,
     ) -> io::Result<Vec<u8>> {
-        let raw = self.request_raw(ep, msg_id, content, timeout)?;
-        // The reply carries the transaction id we sent; match it so an
-        // earlier request's late reply is not taken for this one's.
+        let raw = self.request_raw(ep, msg_id, content, timeout, true)?;
+        // The reply carries the transaction id we sent; request_raw already
+        // skipped everything that was not that reply.
         if raw.len() >= 3 {
             let r_tx = u16::from_le_bytes([raw[1], raw[2]]);
             if r_tx != self.tx {
-                // A reply to another transaction: keep waiting is not an
-                // option here (request_raw already returned), so treat a
-                // mismatched id as a failure the caller can retry.
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "qmi tx mismatch"));
             }
         }
