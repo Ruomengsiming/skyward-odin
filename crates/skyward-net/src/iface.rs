@@ -240,7 +240,7 @@ pub fn enable_gro_hw(interface: &str) -> Result<()> {
     let at = 8 + word * 16;
     let available = u32::from_ne_bytes(gbuf[at..at + 4].try_into().expect("4 bytes"));
     let never_changed = u32::from_ne_bytes(gbuf[at + 12..at + 16].try_into().expect("4 bytes"));
-    let _ = eprintln!(
+    eprintln!(
         "cellular: ethtool {interface} word{word} avail={available:#010x} never={never_changed:#010x} gro_hw_bit={bit}"
     );
 
@@ -466,7 +466,7 @@ fn attr(out: &mut Vec<u8>, ty: u16, value: &[u8]) {
     out.extend_from_slice(&((4 + value.len()) as u16).to_ne_bytes());
     out.extend_from_slice(&ty.to_ne_bytes());
     out.extend_from_slice(value);
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push(0);
     }
 }
