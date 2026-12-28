@@ -47,12 +47,16 @@ cd providers/aera
 ## 打包进镜像
 
 ```powershell
-$env:SKYWARD_ODIN_PROVIDER='<repo>\out\aera-cellular-provider'
+$env:SKYWARD_ODIN_PROVIDER='<repo>\providers\aera\aera-cellular-provider.apn13'
+$env:SKYWARD_ODIN_MODEM_LOADER='<repo>\devices\odin\modem_loader.ko'
 & $env:MIMO_PYTHON devices\odin\pack\build.py
 ```
 
 `build.py` 会把二进制放到 ramdisk `system/bin/aera-cellular-provider`，
 同时打包 `aera-cellular-launch.sh` 和 `modem_loader.ko`。
+**两个变量都必须显式设置**（2026-12-29 起）：不设 `SKYWARD_ODIN_MODEM_LOADER`
+就不打包 `.ko`——纯 Rust 构建正是如此（它持 `/dev/subsys_modem` fd，不需要模块），
+但 provider 的 `Module()` 没有 `.ko` 就只能落到只拉 ADSP 的 boot trigger，modem 起不来。
 
 ## 与 skyward 的关系
 

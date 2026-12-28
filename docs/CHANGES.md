@@ -114,12 +114,13 @@
 - **IPv6**：`GetCurrentSettings` 的请求掩码发满 `u32::MAX` 一次取回双栈（原先声明 4 字节却只发 1 字节，等于什么都没请求，已修）；IPv6 用 TLV `0x25`（地址 + 前缀长度）/ `0x26`（网关）/ `0x27`（DNS），地址与默认路由经 rtnetlink 配置。
 - **SIM PIN（方案 3）**：`sim()` 读到 `PIN_REQUIRED` 时，用调用方传入的 PIN 走 `QMI_UIM EnterPIN`，等卡注册就绪再拨。方案 b（读 keystore 里存的 PIN 自动解锁）留作增强——实测 PIN 是 keystore 加密的（`PinStorage_longTerm_ua_key`，凭据门控），要另写 Keystore2 客户端。
 
-**真机验证状态：** QRTR 传输与 modem 节点发现在真机上已验证（node 5 的 DMS/NAS 有应答）；但 modem 子系统在 recovery 里卡在 `OFFLINING`（它由 XBL 加载，recovery 没有触发其启动的机制），UIM/WDS 尚不应答，拨号停在 WDS 一步。详见 `devices/odin/README.md`。
+**真机验证状态：** QRTR 传输与 modem 节点发现在真机上已验证（node 5 的 DMS/NAS 有应答）；但 modem 子系统在 recovery 里卡在 `OFFLINING`（它由 XBL 加载，recovery 没有触发其启动的机制），UIM/WDS 尚不应答，拨号停在 WDS 一步。详见 `devices/odin/README.md`。（此为当时状态；modem 启动与拨号的后续修复与验收见 §2.7c、§2.7d。）
 
 ### 2.7c 蜂窝数据交付路径与 GitHub token（2026-12-20）
 
-§2.7b 那条 QMI 拨号路径不是交付路径（modem 在 recovery 里起不来）。交付的是
-外部 provider（见 `README.md` / `FEATURES.md` / `docs/CELLULAR.md`），UI 侧新增：
+§2.7b 那条 QMI 拨号路径**当时**不是交付路径（modem 在 recovery 里起不来）。
+交付的是外部 provider（见 `README.md` / `FEATURES.md` / `docs/CELLULAR.md`），
+UI 侧新增：
 
 - `skyward-ui/src/app/cellular.rs` **（新）** —— 移动数据页：开关、状态与详情；
   运营商名按「PLMN 查表 → `spn` → PLMN 数字」取（`carrier()`），因为 modem 的
@@ -133,6 +134,21 @@
   （恢复模式启动后复制到 `/data/adb/magisk`）。
 - `devices/odin/pack/{build,odin_pack}.py` —— 打包入口：provider
   （`SKYWARD_ODIN_PROVIDER`）、modem_loader、magisk 运行时与补丁。
+
+### 2.7d 纯 Rust 拨号成为默认交付 + 无 `.ko` modem 启动（2026-12-28/29）
+
+§2.7b 的 QMI 路径经修复后**真机 A5 验收通过，取代 provider 成为默认交付**；
+`modem_loader.ko` 从 Rust 路径中移除。详见 `docs/CELLULAR_ROUTE.md` §2.5/§2.6。
+
+| 位置 | 内容 |
+|------|------|
+| `skyward/src/cellular.rs` | **对齐 AERA 的拨号定稿**：绑定拆分（NAS 0x45 仅 bring-up，每次拨号只重发 WDS 半边——拨号时重发 NAS 会把注册打掉）、`set_online` 改 4 字节载荷、`attach()` 判据对齐（registered+PS，LTE TLV 只作诊断）、注册两轮 15s+轮间重绑、`StartNetwork` 应答 45s（3s 超时会把首拨误判成 Try again）、拨号路径去掉 `WDS 0x25`/`GRO_HW`/`IPv6`（分别挪到 `SKYWARD_STATS`/`SKYWARD_GRO` 环境变量后，默认关）、`place_call`+`hold` 拆分（UI 线程永久持有 QMI 客户端）、拨号写 `/skyward/run/cellular-link`、hold 每 30s NAS 0x4f 信号采样（bars/dbm/rat） |
+| `skyward/src/main.rs` | reprobe 的 mss 分支**只持 `/dev/subsys_modem` fd** 拉起 MSS（删掉 `finit_module modem_loader.ko` 循环）——Rust 镜像不再打包 `.ko`，2026-12-29 无 `.ko` 镜像 A5 5/5×2 验证 |
+| `skyward/src/mobile.rs` | 无 provider 时的状态回退：读 `cellular-link` 合成 `Cellular`（按接口+默认路由判活）、`link_alive` 真实 ping 验活、`resume_own`/`disconnect_own`、拨号中标记 |
+| `skyward/src/ui.rs` | 开关语义对齐 provider：ON=验活恢复否则释放旧 hold 整套重拨、OFF=`DIAL_CANCEL` 取消进行中拨号+链路 down、失败自动重排（PIN 除外）、拨号中显示「启动中」、arrive 门禁不再等 provider 的 device work（自动拨号 430s→14s） |
+| `devices/odin/pack/build.py` | `SKYWARD_ODIN_MODEM_LOADER` 改为**仅显式设置才打包**（provider 专属）；纯 Rust 与 CI 不设 |
+| `devices/odin/pack/odin_pack.py` | 无 provider 时打包 `exit 0` 的 stub launcher，消掉每靴 `devices not brought up` 报错 |
+| 验收 | `net_verify` 5/5 多轮（含 OFF/ON 循环、无 `.ko` 镜像）；协议修正：先关 WiFi、网关不回 ICMP 不作门禁、先证 bearer 活再 verify |
 
 ### 2.8 其它
 

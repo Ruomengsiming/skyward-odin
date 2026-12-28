@@ -24,6 +24,10 @@ Environment:
     SKYWARD_ODIN_LIBS          default: devices/odin/libs (override to use another snapshot)
     SKYWARD_ODIN_OUT           default: <repo>/out/skyward-odin.img
     SKYWARD_ODIN_PROVIDER      the cellular provider binary to pack; none packed when unset
+    SKYWARD_ODIN_MODEM_LOADER  the module the provider loads; packed only when set.
+                               The recovery's own dial needs no module — it holds
+                               /dev/subsys_modem open instead — so a pure Rust
+                               build sets nothing and ships no modem_loader.ko.
     SKYWARD_ODIN_MODEM_LOADER  the module the provider loads; default: devices/odin/modem_loader.ko
     SKYWARD_ODIN_QEMU          the static qemu that runs the aarch64 magiskboot
 
@@ -112,10 +116,11 @@ else:
 
 # The cellular provider and the module it loads are the working area's, not
 # the repo's: another build owns the provider binary, so it is named from the
-# environment rather than pinned here.
+# environment rather than pinned here. The module is packed only where it is
+# named: the provider loads it itself (session.cpp:531), while the recovery's
+# own dial holds /dev/subsys_modem open and needs no module at all.
 PROVIDER = os.environ.get("SKYWARD_ODIN_PROVIDER")
-MODEM_LOADER = (os.environ.get("SKYWARD_ODIN_MODEM_LOADER")
-                or os.path.join(ODIN, "modem_loader.ko"))
+MODEM_LOADER = os.environ.get("SKYWARD_ODIN_MODEM_LOADER")
 QEMU = os.environ.get("SKYWARD_ODIN_QEMU")
 
 BINARY = os.path.join(ROOT, "target", "aarch64-linux-android", "release", "skyward")
@@ -149,7 +154,7 @@ ARGS = [
 
 if PROVIDER:
     ARGS += ["--provider", PROVIDER]
-if os.path.exists(MODEM_LOADER):
+if MODEM_LOADER:
     ARGS += ["--modem-loader", MODEM_LOADER]
 if QEMU:
     ARGS += ["--magisk-qemu", QEMU]

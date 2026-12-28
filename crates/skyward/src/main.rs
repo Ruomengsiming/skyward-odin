@@ -5,7 +5,6 @@ use skyward_config::{ramdisk, DeviceConfig};
 use skyward_programs::secure::Started;
 use skyward_sys::{bcb, Power};
 use skyward_vab::SnapshotState;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "android")]
@@ -1093,44 +1092,18 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
                 if std::path::Path::new("/system/bin/aera-cellular-provider").exists() {
                     skyward_sys::kmsg("AERA provider is present; it starts the modem itself")?;
                 } else {
-                // Load modem_loader.ko first: its init_module calls
-                // subsystem_get_with_fwname("modem", NULL), the same PIL
-                // entry the system's own loader uses. AERA's working dial
-                // starts the modem this way (session.cpp:529-531), and the
-                // /dev/subsys_modem fallback below may not wire the IPA data
-                // path the same way.
-                let mut loaded = false;
-                for root in ["/system/bin", "/vendor/lib/modules", "/lib/modules"] {
-                    let path = format!("{root}/modem_loader.ko");
-                    if let Ok(f) = std::fs::File::open(&path) {
-                        // SAFETY: finit_module is a plain syscall on a valid fd.
-                        // The second argument is module parameters; AERA
-                        // passes "" (not NULL — that is EFAULT on this kernel).
-                        let r = unsafe {
-                            libc::syscall(libc::SYS_finit_module, f.as_raw_fd(), c"".as_ptr(), 0i32)
-                        };
-                        if r == 0 {
-                            skyward_sys::kmsg("modem_loader: init_module called subsystem_get_with_fwname")?;
-                            loaded = true;
-                            break;
-                        }
-                        let e = std::io::Error::last_os_error();
-                        if e.raw_os_error() == Some(libc::EEXIST) {
-                            skyward_sys::kmsg("modem_loader: already loaded")?;
-                            loaded = true;
-                            break;
-                        }
-                        skyward_sys::kmsg(&format!("modem_loader: {path}: {e:#}"))?;
-                    }
-                }
-                if !loaded {
-                    // Fall back to /dev/subsys_modem: opening it calls
-                    // subsystem_get on the modem and holds a subsystem
-                    // reference. Without a held reference the modem's PIL
-                    // boot completes and is then torn down a moment later
+                    // The recovery's own path holds /dev/subsys_modem open:
+                    // opening it calls subsystem_get on the modem and holds a
+                    // subsystem reference — the same PIL start the loader
+                    // module used to ask for, from userspace with no kernel
+                    // module of our own. Without a held reference the modem's
+                    // PIL boot completes and is then torn down a moment later
                     // (refcnt reaches zero -> subsystem_restart_dev). The fd
                     // is leaked on purpose so the modem stays ONLINE for the
-                    // life of the recovery.
+                    // life of the recovery. Verified end to end on odin
+                    // (2026-12-29): QMI up in 0.7s, subsys8 stable, A5
+                    // net_verify 5/5 — modem_loader.ko ships for the provider
+                    // only, which loads it itself.
                     match std::fs::OpenOptions::new()
                         .read(true)
                         .write(true)
@@ -1142,7 +1115,6 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
                         }
                         Err(e) => skyward_sys::kmsg(&format!("could not hold the modem subsystem open: {e:#}"))?,
                     }
-                }
                 } // end of "no AERA provider" branch
             } else {
                 skyward_sys::kmsg(&format!("modem subsystem {device} is left as the kernel left it"))?;

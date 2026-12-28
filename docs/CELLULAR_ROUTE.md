@@ -59,7 +59,7 @@ IPA 自动上电、provider 自动启动、空 APN 解析为 `ctnet`、`rmnet_ae
 | 里程碑 | 状态 |
 |---|---|
 | IPA 固件 + `rmnet_ipa0` | ✅ |
-| modem 启动（`modem_loader.ko` finit_module） | ✅ |
+| modem 启动（`/dev/subsys_modem` 持 fd，**无 `.ko`**） | ✅（2026-12-29 A5 复验；`.ko` 仅 provider 构建打包） |
 | helpers（rmt_storage/tftp_server/persist） | ✅ |
 | QRTR/QMI 服务注册 | ✅（`dms/nas/uim/wds` 均应答） |
 | SIM Ready + CS 注册 + PS ATTACHED（`radio=5GNR`） | ✅ |
@@ -152,18 +152,45 @@ IPA 自动上电、provider 自动启动、空 APN 解析为 `ctnet`、`rmnet_ae
 
 **Git 分支**：`main` = `fork/main`（纯 Rust 拨号 + provider 源码同仓；`cellular/rust-dial` 已并入）。
 
-**已验证（2026-12-29）**：`/dev/subsys_modem` 持 fd 回退路径**端到端全链路通过**——
-打包时以 `SKYWARD_ODIN_MODEM_LOADER=/nonexistent` 去掉 `modem_loader.ko`（镜像
-`skyward-odin-rust-noloader.img`，sha `C00BAF44…`）：kmsg 只有
-`holding the modem subsystem open`（无任何 modem_loader 行），QMI 四服务 0.7s 注册，
+**已验证（2026-12-29）：Rust 路径默认不再打包、也不需要 `modem_loader.ko`。**
+`main.rs` 的 reprobe 分支现在**只**持 `/dev/subsys_modem` 的 fd（`mem::forget`）拉起 MSS；
+`build.py` 仅在显式设置 `SKYWARD_ODIN_MODEM_LOADER` 时才打包 `.ko`——那是 **provider 构建**
+的事（`session.cpp:531` 的 `Module()` 自己加载它），纯 Rust 构建与 CI 均不设该变量。
+
+验证记录（镜像 `skyward-odin-rust-noloader.img`，sha `C00BAF44…`，与现默认构建等价）：
+kmsg 只有 `holding the modem subsystem open`（无任何 modem_loader 行），QMI 四服务 0.7s 注册，
 subsys8 持续 ONLINE 200s+ 不掉，自动拨号 14.4s 发起、132.5s 拨通，
-`net_verify` 两次 **5/5**。`.ko` 与持 fd 两条路径现在都实测可用；
-`.ko` 仍作首选（与 AERA 同入口、v1.1 带 workqueue），回退不再存疑。
-打包脚本 `out/pack-rust-noloader.sh` 可复现该镜像。
+`net_verify` 两次 **5/5**。`.ko`（v1.1，源码已丢）自此降级为 provider 专属组件；
+打包脚本 `out/pack-rust-noloader.sh` 可复现该镜像，`out/pack-rust-provider.sh` 已显式带上 `.ko`。
 
 **待办**：
 1. T15.3-15.7 交付链
 2. 注册窗口 2s 死亡的根因（拨号后 NAS 跌 SEARCHING 不自恢复）——不影响 A5，但影响无人值守稳定性
+
+### 2.6 最新路线（2026-12-29）
+
+**已完成（本里程碑全部验收过真机）**：
+
+| 项 | 证据 |
+|---|---|
+| A5 真实流量 | 纯 Rust 拨号 `net_verify` **5/5 ×3**（baf01d1），OFF/ON 循环后再 **5/5 ×2**（aa14137），无 `.ko` 镜像 **5/5 ×2**（本节） |
+| 拨号对齐 AERA | 绑定拆分（NAS 0x45 仅 bring-up）、`set_online` 4 字节、注册两轮重绑、去掉 0x25/GRO/IPv6（baf01d1） |
+| 移动数据 UI | 无 provider 时页面/首页行/开关全通：`cellular-link` 状态回退、后台 `place_call`+永久 hold、OFF 取消/ON 验活重拨、拨号中显示启动中（aa14137） |
+| 状态栏图标 | hold 线程每 30s NAS 0x4f 采样 → `bars/dbm/rat` → 四格扇+数据箭头（aa14137） |
+| 自动拨号时序 | 开机 ~14s 发起（修复 arrive 门禁 + `StartNetwork` 45s 超时 + stub launcher，aa14137） |
+| modem 启动 | 持 fd 路径端到端 A5（本节）；`.ko` 路径为历史默认，同样验证过 |
+| provider 路线 | 同设备 A/B 实测 5/5（12-29），注册稳定保持，作为对照组 |
+
+**验收协议（必须遵守，见 §2.5）**：先关 WiFi（每轮复查）→ 判据 = 公网 ping + `rmnet_aera` rx 增长
+（运营商网关不回 ICMP，网关 ping 不作门禁）→ 先用 `prove_then_verify` 确认 bearer 活再跑 `net_verify`。
+
+**剩余工作（按优先级）**：
+1. **注册 2s 死亡根因**——拨号后 NAS 常在 2s~38s 内跌 SEARCHING 且不自恢复（流量可继续通，
+   以流量为准）；影响无人驻留场景的稳定性与状态栏信号显示的真实性
+2. **T15.3-15.7 交付链**（见原待办）
+3. **隐藏 WiFi 贴脸定案**——扫描/定向探测/驻留时间均已排查正常，5 个已存 AP 全不在射频范围；
+   拿到 AP 旁定案，若边缘灵敏度不足再做 ini 加长 active 驻留的 A/B
+4. 上游 `origin/main` 落后约 10+ 提交，找窗口合并（安全分支 `pre-upstream-merge` 仍在）
 
 ---
 
@@ -199,6 +226,12 @@ $env:SKYWARD_ODIN_OUT='<out>/skyward-odin-pN.img'
 $env:SKYWARD_ODIN_QEMU='<qemu-aarch64-static>'
 & $env:MIMO_PYTHON devices\odin\pack\build.py
 ```
+纯 Rust 构建**不需要**任何 modem_loader 环境变量——镜像里没有 `.ko`，modem 由
+`/dev/subsys_modem` 持 fd 拉起（§1 第 5 步、§2.5）。只有 provider 构建才多设两个变量：
+`SKYWARD_ODIN_PROVIDER=<provider 二进制>` 与
+`SKYWARD_ODIN_MODEM_LOADER=<devices/odin/modem_loader.ko>`（provider 自己加载它）。
+CI 走同一条 `build.py` 路径、不设这两个变量，产出即纯 Rust 无 `.ko` 镜像。
+
 刷写走 `android-debug-mcp`：`device_reboot(bootloader)` → `fastboot_flash(boot,b,backup=boot_b.img)` →
 `fastboot_reboot(recovery)`。备份 `backups/<serial>/boot_b.img`
 （sha256 `f695fec8…`）。`/tmp` 是 tmpfs，每次重启清空，探针要重推。

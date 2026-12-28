@@ -177,12 +177,14 @@ ready_hardware_service = "android.hardware.gatekeeper@1.0::IGatekeeper/default"
 # the firmware is mounted; the recovery re-probes them once it is mounted,
 # so PIL asks again and ueventd answers.
 #
-# Only the IPA firmware subsystem is re-probed, and it must be up BEFORE
-# the modem: with IPA down the modem self-crashes about seven seconds after
+# Only the IPA firmware subsystem is re-probed first: it must be up BEFORE
+# the modem, with IPA down the modem self-crashes about seven seconds after
 # it goes online (kernel: enl2_dl fault), while with IPA online it runs
-# indefinitely with no crashes. The modem itself is not here on purpose: it
-# is owned by the external provider program that a program below starts,
-# and that provider refuses to take over a modem someone else started.
+# indefinitely with no crashes. The modem (4080000.qcom,mss) is re-probed
+# too: that branch holds /dev/subsys_modem open to start the MSS PIL and
+# keep the reference — no modem_loader.ko in the image (verified A5
+# 2026-12-29, CELLULAR_ROUTE §2.5). Where the AERA provider is packed in,
+# skyward skips the start entirely and the provider loads the .ko itself.
 [modem]
 reprobe = ["soc:qcom,ipa_fws", "4080000.qcom,mss"]
 # Start the vendor rmt_storage and tftp_server. They are the recovery's

@@ -133,21 +133,20 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
   recovery 时把启动槽切到 boot_b。
 - **MIX 4 硬件适配**：WLAN 固件（`amss.bin` 等，缺了加载 Wi-Fi 会把内核打挂）、
   AW8697 触觉、USB 充电电流修复、`fstab.default` 与 gatekeeper 服务接线。
-- **蜂窝数据 —— 真机端到端验收通过（2026-12-20）。**
-  `aera-cellular-provider` 守护进程（`mobile_data_odin/`）独占 modem、QMI、
-  数据呼叫与 `rmnet_aera`。首次 connect 时 `finit_module
-  /system/bin/modem_loader.ko` 把 MSS 拉到 `ONLINE`，再走 WDS IPv4 会话，
-  创建 `rmnet_ipa0` → `rmnet_aera`（mux 1）并配置地址/网关/DNS。验收
-  A2/A4/A5/A7 全过：`status.json` 报 `connected:true`（4G、APN `ctnet`）；
-  关掉 WLAN 后 `toybox ping -c 5 223.5.5.5` **5/5、0% 丢包**，且
-  `rmnet_aera` 的 `rx_bytes` 实增；双默认路由共存（wlan0 metric 0、
-  `rmnet_aera` metric 30000），Wi-Fi 保持优先。控制 socket
-  `/dev/socket/aera-cellular`，状态 `/tmp/aera-cellular/status.json`。
-  provider 在时 `recovery cellular` CLI 正确拒绝拨号。Skyward 自带 QMI
-  路径的注册/固件崩溃记录仍在
-  [`docs/CELLULAR_HANDOFF.md`](docs/CELLULAR_HANDOFF.md) —— **交付路径是
-  provider，不是该 CLI**。协议与验收细节见
-  [`docs/CELLULAR.md`](docs/CELLULAR.md)。移动数据页显示运营商名时用的是服务
+- **蜂窝数据 —— 真机端到端打通，两条路线均验收。**
+  **纯 Rust 拨号（默认交付，2026-12-28/29 A5 验收）**在
+  `crates/skyward/src/cellular.rs`：持 `/dev/subsys_modem` 的 fd 把 MSS 拉到
+  `ONLINE`——**镜像里不打包也不需要 `modem_loader.ko`**——按对齐 AERA 的序列
+  拨 WDS IPv4 会话，创建 `rmnet_ipa0` → `rmnet_aera`（mux 1）并配置
+  地址/网关/DNS。关 WLAN 后 `net_verify` **5/5、0% 丢包**、`rmnet_aera`
+  `rx_bytes` 实增（OFF/ON 循环与无 `.ko` 镜像均复验）；移动数据页、开关与
+  状态栏图标由它支撑，开机约 14 秒自动拨号。**AERA provider 路线
+  （2026-12-20 验收，2026-12-29 A/B 复验 5/5）**由守护进程独占 modem：
+  它自己 `finit_module` 加载 `modem_loader.ko`（**仅 provider 构建打包**，
+  `SKYWARD_ODIN_MODEM_LOADER`），走 `/dev/socket/aera-cellular` 与
+  `/tmp/aera-cellular/status.json`；provider 在时 CLI 委托给它、skyward
+  不自启 modem。验收细节与协议见 `docs/CELLULAR_ROUTE.md` §2.5/§2.6。
+  移动数据页显示运营商名时用的是服务
   网络的 PLMN（`46011` → 中国电信），不是 modem 自报的 operator 文本——后者
   在本机不是合法 UTF-8（显示为乱码）。SIM 的 `EF_SPN` 本应优先，但本机 modem
   拒绝这条 UIM 读文件请求（QMI 48），所以最终显示的是 PLMN 查表结果。PLMN 与

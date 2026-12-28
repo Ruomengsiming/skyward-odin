@@ -26,13 +26,15 @@
 >   `subsystem_get_with_fwname("modem","modem")`。
 > - 仓库里有**两个** `.ko`：`devices/odin/modem_loader.ko`（**7,592 B，v1.1**，NDK clang +
 >   kheaders 编译，带 `__cfi_check` stub、workqueue 调用、vermagic 精确匹配
->   `5.4.259-qgki-…`，**打包默认用的就是它**）与 `providers/modem_loader/modem_loader.simple.ko`
+>   `5.4.259-qgki-…`）与 `providers/modem_loader/modem_loader.simple.ko`
 >   （5,000 B，14 行源码 + `mkko.py` 产物，CRC `0x1E5B7AB7` 与内核不符、无 CFI stub）。
 >   源码见 `providers/modem_loader/{modem_loader.c,mkko.py,README.md}`；**v1.1 的源码已丢失**，
 >   逻辑由 strings 逆推（README 有记录）。AERA provider 源码已 vendor 进 `providers/aera/`。
-> - 12-21 打包的 `skyward-odin-aera-5ac95c0.img` 装的是 5,000 B 那份（当时
->   `devices/odin/modem_loader.ko` 还不存在，由 `SKYWARD_ODIN_MODEM_LOADER` 外指）；按当前
->   仓库默认打包会装 7,592 B 的 v1.1。
+> - **打包归属（2026-12-29 起）**：`build.py` **仅在显式设置 `SKYWARD_ODIN_MODEM_LOADER` 时**
+>   打包 `.ko`——那是 provider 构建（provider 的 `Module()` 自己加载它）；纯 Rust 构建与 CI
+>   **不设该变量、镜像里没有 `.ko`**，modem 由 `main.rs` 持 `/dev/subsys_modem` fd 拉起，
+>   已端到端 A5 验证（`CELLULAR_ROUTE.md` §2.5/§2.6）。历史上「默认打包 7,592 B v1.1」
+>   的说法自该日起失效。
 >
 > **仍然未验证**：12-19/12-20 的 A1–A8 验收跑的是当时的 `aera-cellular-provider.apn7`，而本
 > 工作区 12-18 那个二进制里 `modem_loader` 字符串为 0 次、只有 `boot_adsp/boot`——两者不是

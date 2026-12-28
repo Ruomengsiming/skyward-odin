@@ -163,23 +163,23 @@ tested end to end on the phone:
 - **MIX 4 hardware bring-up**: WLAN firmware (`amss.bin` and the rest — without
   them loading Wi-Fi panics the kernel), AW8697 haptics, the USB
   input-current charging fix, `fstab.default` and the gatekeeper service.
-- **Cellular data — end-to-end verified on device (2026-12-20).**
-  The `aera-cellular-provider` daemon (`mobile_data_odin/`) owns the modem,
-  QMI, the data call and `rmnet_aera`. On first connect it loads
-  `system/bin/modem_loader.ko` to bring the MSS subsystem to `ONLINE`, then
-  runs a WDS IPv4 session, creates `rmnet_ipa0` → `rmnet_aera` (mux 1) and
-  configures address/gateway/DNS. Acceptance A2/A4/A5/A7 all pass:
-  `status.json` reports `connected:true` on 4G with APN `ctnet`;
-  with WLAN down, `toybox ping -c 5 223.5.5.5` returns **5/5, 0% loss**
-  and `rmnet_aera` `rx_bytes` grows; both default routes coexist
-  (wlan0 metric 0, `rmnet_aera` metric 30000) so Wi-Fi stays preferred.
-  Control socket: `/dev/socket/aera-cellular`; status:
-  `/tmp/aera-cellular/status.json`. The `recovery cellular` CLI correctly
-  refuses to dial while the provider is running. The older Skyward-native
-  QMI path's registration/firmware-crash notes remain in
-  [`docs/CELLULAR_HANDOFF.md`](docs/CELLULAR_HANDOFF.md) — **the delivery
-  path is the provider, not that CLI**. Full protocol and acceptance
-  details: [`docs/CELLULAR.md`](docs/CELLULAR.md). The mobile-data page names
+- **Cellular data — end-to-end verified on device, two paths.**
+  The **pure Rust dial (the default delivery, A5 verified 2026-12-28/29)**
+  lives in `crates/skyward/src/cellular.rs`: it holds `/dev/subsys_modem`
+  open to bring the MSS subsystem to `ONLINE` — **no `modem_loader.ko` is
+  packed or needed** — dials an AERA-aligned WDS IPv4 session, creates
+  `rmnet_ipa0` → `rmnet_aera` (mux 1) and configures address/gateway/DNS.
+  With WLAN down, `net_verify` returns **5/5, 0% loss** and `rmnet_aera`
+  `rx_bytes` grows (re-verified across OFF/ON cycles and a no-.ko image);
+  the UI's mobile-data page, switch and status-bar icons run off it from
+  ~14s after boot. The **AERA provider path (verified 2026-12-20, A/B
+  re-verified 5/5 on 2026-12-29)** has the daemon own the modem: it loads
+  `system/bin/modem_loader.ko` (packed only for provider builds via
+  `SKYWARD_ODIN_MODEM_LOADER`) and answers on
+  `/dev/socket/aera-cellular` / `/tmp/aera-cellular/status.json`; when it
+  is present the CLI delegates and skyward does not start the modem itself.
+  Details and the acceptance protocol: `docs/CELLULAR_ROUTE.md` §2.5/§2.6.
+  The mobile-data page names
   the carrier from the serving network's PLMN (`46011` → China Telecom), not
   from the modem's own operator text, which is not valid UTF-8 on this modem;
   the SIM's `EF_SPN` is read first when the provider can, but this modem

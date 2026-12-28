@@ -3,6 +3,11 @@
 内核模块，`init_module` 里调 `subsystem_get_with_fwname("modem", 0)` 启动 modem PIL。
 AERA provider 通过 `finit_module` 加载它（session.cpp:529-531）。
 
+> **适用范围（2026-12-29）**：本模块**只为 provider 构建打包**（`SKYWARD_ODIN_MODEM_LOADER`
+> 显式设置时 `build.py` 才装进镜像）。Rust 重构路径不再需要它——`main.rs` 直接持
+> `/dev/subsys_modem` 的 fd 完成同一件事（PIL 拉起 + refcnt 保持），已端到端 A5 验证
+> （`docs/CELLULAR_ROUTE.md` §2.5）。纯 Rust 镜像与 CI 产物里**没有**这个文件。
+
 ## 文件
 
 | 文件 | 说明 |
