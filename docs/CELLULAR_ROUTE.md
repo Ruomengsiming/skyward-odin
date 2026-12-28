@@ -114,20 +114,48 @@ IPA 自动上电、provider 自动启动、空 APN 解析为 `ctnet`、`rmnet_ae
 | p12 | 建链后加 **IPA op 6/7/5** | 已测：`0x00a2/0x4d/0x20` 全 SUCCESS，会话仍不连 |
 | p13 | 同上 + APN 解析 / mode cycle / 更多日志 | 已测：`0x20` SUCCESS（handle `0x90efc1e4`），`0x22` 仍不 connected |
 
-### 2.5 当前状态（2026-12-28）
+### 2.5 当前状态（2026-12-28 晚，本仓库最终镜像复验）
 
-**已达成**：纯 Rust 拨号 DL=100%（`net_verify` sent=5 received=5 loss=0%，rxPackets 持续增长）。
+**已达成（A5 复验通过）**：纯 Rust 拨号在 `skyward-odin-rust-final.img`（无 provider）上
+`net_verify` **三轮全部 `sent=5 received=5 loss=0%`、`available:true`**，每轮 `rx +5 pkts / +420 B`
+（恰为 5 个 ICMP 应答 × 84 B），`tx_dropped=0`，`wlan0` 全程 down，默认路由唯一在 `rmnet_aera`。
 
-**Git 分支**：
-- `main`：provider 路线（AERA 服务定义 + modem_loader.ko + providers/ 源码）
-- `cellular/rust-dial`：纯 Rust 拨号（DL=100%）
+**本轮定稿的改动**（相对 12-28 上午通过点 `68eadd1`/`36ad995`）：
 
-**待验证**：
-1. `/dev/subsys_modem` 回退是否也能通（移走 modem_loader.ko 测试）
-2. WDS 0x25 TLV 格式修正（当前 MALFORMED_MSG）
-3. T15.3-15.7 交付链
-3. 若仍不连，怀疑 PS 附着判据未真满足（`NAS 0x24` byte2==1 且 `NAS 0x4d` domain∈{2,3}），
-   回到注册层核查，而不是继续在 WDS 层加报文。
+1. **绑定拆分**：`bind_subscription`（WDS 0xaf/0xb0 **+ NAS 0x45**）只在 bring-up / 注册等待前发；
+   每次 `dial()` 只发 `bind_data_subscription`（WDS 半边）。AERA 注释明说 NAS 0x45 不随数据开重复发
+   （`session.cpp:435-437`）——拨号时重发会把已建立的注册打掉（实测 dial+2s 跌 SEARCHING）。
+2. `set_online` 用 AERA 的 4 字节载荷 `Tlv(0x01,{0})`（`session.cpp:731,754`）。
+3. `attach()` 判据对齐 AERA（`registered && ps==1 && domain_ok`），LTE TLV 只作诊断不作门禁。
+4. 注册等待改为两轮 15s + 轮间重绑（`session.cpp:793-836`），绑定提前到等待之前。
+5. **拨号路径去掉三件 AERA 不做的事**：`WDS 0x25` 统计查询、`GRO_HW` ethtool、IPv6 配置——
+   分别改在 `SKYWARD_STATS`/`SKYWARD_GRO` 环境变量后面（默认关）。
+6. `SKYWARD_CELLULAR_HOLD=<secs>`：拨号后保持 QMI 客户端并每 2s 打 `HOLD poll` 日志（取证用）。
+
+**验收协议（2026-12-28 修正，必须遵守）**：
+
+- **跑任何网络验证前先 `ifconfig wlan0 down`**，且验证循环里每轮复查（auto-join 会把 wlan0 拉起来）；
+  默认路由必须在 `rmnet_aera`（`WRONG-IFACE` 即判无效）——否则 WiFi 抢路造成假阳性。
+- **运营商网关不回 ICMP echo**（实测 35/35 FAIL，provider 路线同样 FAIL）：
+  网关 ping 只记录**不作门禁**；判据 = 公网 `223.5.5.5` ping 通 + `rmnet_aera` rx 增长 + wlan0 保持 down。
+- **先证明 bearer 活再跑 `net_verify`**：注册窗口与 bearer 存活是两个独立的随机条件；
+  配方 = `prove_then_verify.sh`（HOLD=120 拨号 + ping 循环，首个 `PUBLIC OK` 打印 READY）→
+  READY 后**立刻** `net_verify`。窗口外/ bearer 死后补跑必然 100% loss。
+
+**已知偏差（如实记录）**：
+
+- `cellular --regstate` 在数据实际通流时仍可能显示 `SEARCHING registered=no`——
+  NAS serving-system 显示与 bearer 存活不同步，**通流以 net_verify/计数为准，不以 regstate 为准**。
+- 注册窗口长短随机（实测 2s~38s）；窗口过后 `radio=NONE` 不自恢复（同靴第二拨偶发可再通）。
+- `rmnet_ipa0.tx_dropped` 非 0（IPA 父链有丢弃计数）是常态；判据只看业务接口 `rmnet_aera` 的 `tx_dropped==0`。
+- 路由 metric 显示 29999（ioctl `rt_metric` 语义比 `ip route` 少 1），纯外观，对齐 AERA 时传 30000。
+
+**Git 分支**：`main` = `fork/main`（纯 Rust 拨号 + provider 源码同仓；`cellular/rust-dial` 已并入）。
+
+**待办**：
+1. `/dev/subsys_modem` 回退路径是否也能通（移走 modem_loader.ko 测试）
+2. T15.3-15.7 交付链
+3. 注册窗口 2s 死亡的根因（拨号后 NAS 跌 SEARCHING 不自恢复）——不影响 A5，但影响无人值守稳定性
 
 ---
 
@@ -169,9 +197,12 @@ $env:SKYWARD_ODIN_QEMU='<qemu-aarch64-static>'
 
 ---
 
-## 4. 下一步（唯一未解：数据会话不连）
+## 4. 下一步（历史文本，已被 §2.5 取代——保留仅作 p 系列排查的参照）
 
-**现象**：`0x00a2`/`0x004d`/`0x0020` 全部 QMI SUCCESS（拿到 session handle），
+> **本节写于「0x22 永不 connected」时期，问题已在后续 p 系列与 12-28 定稿中解决**
+> （A5 见 §2.5）。以下现象与待测清单**不再是当前状态**，不要据此行动。
+
+**现象（当时）**：`0x00a2`/`0x004d`/`0x0020` 全部 QMI SUCCESS（拿到 session handle），
 `rmnet_skyward` 建成，但 `WDS 0x22` 的 TLV 0x01 在 60s 内始终 ≠ 2，故 `0x2d` 无设置。
 
 **待测（p12）**：第 16 步的 IPA op 6/7/5 是否让会话连上。若无变化，按序排查：

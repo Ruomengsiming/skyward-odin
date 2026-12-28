@@ -430,17 +430,20 @@ impl Modem {
         Ok(if qmi::result_ok(&body) { Sim::Ready } else { Sim::Absent })
     }
 
-    /// Set DMS operating mode (0 = ONLINE) with qcril's 12-byte payload
-    /// (mode u8 + TLV 0x10 five zero bytes). Needed before a data call:
-    /// the modem sits in mode 5 after bring-up and will not register.
-    /// AERA sends only TLV 0x01{0}, but its modem comes up via
-    /// modem_loader.ko in a state that does not need the extra TLV;
-    /// ours comes via /dev/subsys_modem and does.
+    /// Set DMS operating mode (0 = ONLINE).
+    ///
+    /// The payload is exactly what AERA sends — `Tlv(0x01, {0})`, four bytes
+    /// (`session.cpp:731,754`) — because this request is also what restarts
+    /// network selection on odin: the first connect of a boot gets a free
+    /// "restart network selection" from it (`session.cpp:837-841`). The
+    /// twelve-byte qcril form with an extra TLV `0x10` was accepted without
+    /// error and left the modem `SEARCHING` with `radio=NONE` whatever the
+    /// wait, so the unexplained TLV is gone rather than kept "because qcril
+    /// sends it". Needed before a data call: the modem sits in mode 5 after
+    /// bring-up and will not register.
     pub fn set_online(&self) -> io::Result<()> {
-        let content = [
-            0x01, 0x01, 0x00, 0x00, // mode ONLINE
-            0x10, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ];
+        let mut content = Vec::new();
+        tlv(&mut content, 0x01, &[0x00]); // mode ONLINE
         let mut c = Client::new(&self.sock);
         let body = c
             .request(self.dms, 0x002e, &content, REPLY)
@@ -673,25 +676,35 @@ impl Modem {
         let ss = tlv(&serving, 0x01);
         let (lte, domain, hdr) = (tlv(&info, 0x14), tlv(&info, 0x19), tlv(&info, 0x11));
         let ps = ss.as_deref().and_then(|v| v.get(2)).copied();
+        // The serving system's first field is the registration state; only
+        // REGISTERED (1) counts. AERA gates on exactly this and the PS attach
+        // bit (session.cpp:804: `system[0]==1 && system[2]==1`) — the LTE
+        // service check is its *fallback diagnosis* when neither holds
+        // (session.cpp:878-880), never a third gate on top of them. Gating on
+        // it here reported "never attached" while `ps=ATTACHED`, because this
+        // carrier answers TLV 0x14 as `02 00 00` (service available, true
+        // service not) at the very moment the packet domain is attached.
+        let registered = ss.as_deref().is_some_and(|v| v.first() == Some(&1));
         // Only what the modem sent is judged: a reply without the domain TLV
         // is not a refusal on its own.
         let domain_ok =
             domain.as_deref().is_none_or(|v| v.len() >= 2 && v[0] == 1 && (v[1] == 2 || v[1] == 3));
-        // AERA's LteServiceAvailable() (session.cpp:878) requires TLV 0x14
-        // to report service status 2 (AVAILABLE) in both the serving and
-        // true-service fields. Without it the modem has no data path.
+        // Reported, not gated: AERA's LteServiceAvailable() (session.cpp:403)
+        // reads the same two bytes, and it is what the caller falls back to
+        // when the attach itself fails.
         let lte_ok = lte.as_deref().is_none_or(|v| v.len() >= 2 && v[0] == 2 && v[1] == 2);
         let hex = |f: Option<&Vec<u8>>| f.map(hex::encode).unwrap_or_else(|| "none".to_string());
         let lte_detail = hex(lte.as_ref());
         let _ = skyward_sys::kmsg(&format!(
-            "cellular: NAS 0x4d lte={lte_detail} domain={} hdr={}",
+            "cellular: NAS 0x4d lte={lte_detail} domain={} hdr={} registered={registered}",
             hex(domain.as_ref()),
             hex(hdr.as_ref()),
         ));
         Ok(Attach {
-            attached: ps == Some(1) && domain_ok && lte_ok,
+            attached: registered && ps == Some(1) && domain_ok,
             detail: format!(
-                "ps={} domain={} lte={} hdr={}",
+                "registered={} ps={} domain={} lte={} lte_ok={lte_ok} hdr={}",
+                if registered { "yes" } else { "no" },
                 ps.map(attach_state).unwrap_or_else(|| "none".to_string()),
                 hex(domain.as_ref()),
                 lte_detail,
@@ -782,20 +795,17 @@ impl Modem {
         let _ = ipa(IPA_PIPES); // log-only, same as AERA
         self.open_data_port(endpoint, pipes[1], pipes[2])?;
         self.negotiate_qmap(endpoint)?;
-        // Bind the data subscription after the data port and QMAP format
-        // are set, the order AERA's DataPath uses (session.cpp:932): the
-        // subscription bind selects which SIM application the call rides,
-        // and doing it before the port/format are ready changes how the
-        // modem wires the bearer.
-        if let Err(e) = self.bind_subscription(1) {
-            eprintln!("cellular: {e}");
-            let _ = skyward_sys::kmsg(&format!("cellular: {e}"));
-        }
         // The path bind (WDS 0x00a2) is what ties this call to the IPA
         // endpoint and mux the data channel is programmed for. AERA's
         // DataPath (session.cpp:932-935) treats a refusal as fatal — without
         // the bind the modem does not know which mux or endpoint to send
         // downlink on, and the call reports connected while carrying nothing.
+        // The subscription re-bind here is the WDS half only (AERA
+        // BindDataSubscription): NAS 0x45 stays a bring-up message.
+        if let Err(e) = self.bind_data_subscription(1) {
+            eprintln!("cellular: {e}");
+            let _ = skyward_sys::kmsg(&format!("cellular: {e}"));
+        }
         self.data_path(endpoint)?;
 
         // WDS StartNetworkInterface (0x0020) with the card's own APN (TLV
@@ -885,11 +895,15 @@ impl Modem {
 
     /// Tell the modem which data subscription the call is for.
     ///
-    /// The WDS bind (0x00af) is checked by reading it back (0x00b0); the NAS
-    /// side takes its own bind (0x0045), which the WDS one does not cover. A
-    /// default WDS binding (0xff) does not select the subscription whose UIM
-    /// application was activated, so both are set explicitly.
-    pub fn bind_subscription(&self, sub: u8) -> io::Result<()> {
+    /// The WDS bind (0x00af) is checked by reading it back (0x00b0). This
+    /// half is what a data call re-issues on every connect (AERA
+    /// `BindDataSubscription`, session.cpp:438-446); the NAS half is
+    /// bring-up only — AERA's own comment: Android never re-sends NAS 0x45
+    /// after a data toggle because its NAS client was never released
+    /// (session.cpp:435-437). Re-sending it here, after registration is
+    /// already up, restarts network selection and drops the modem back to
+    /// SEARCHING — the registration loss this dial used to show.
+    pub fn bind_data_subscription(&self, sub: u8) -> io::Result<()> {
         if sub != 1 && sub != 2 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid data subscription"));
         }
@@ -907,6 +921,17 @@ impl Modem {
         if !selected {
             return Err(io::Error::other("the modem did not select the requested data SIM"));
         }
+        Ok(())
+    }
+
+    /// Full subscription bind: the WDS half plus NAS 0x45.
+    ///
+    /// Bring-up only (AERA `BindSubscription`, session.cpp:430-434): the
+    /// NAS side names which subscription the modem registers with, and it
+    /// is sent before the registration wait — never again at dial time.
+    pub fn bind_subscription(&self, sub: u8) -> io::Result<()> {
+        self.bind_data_subscription(sub)?;
+        let mut c = Client::new(&self.sock);
         let mut nas_content = Vec::new();
         tlv(&mut nas_content, 0x01, &[sub - 1]);
         let body = c.request(self.nas, 0x0045, &nas_content, REPLY).map_err(|e| wrap(e, "NAS SetSubscription"))?;
@@ -1022,35 +1047,47 @@ impl Modem {
     /// Read the modem's own packet counters, the evidence of whether the
     /// uplink the AP sent ever arrived and whether the modem tried to answer.
     ///
-    /// WDS GetPacketStatistics (0x0025): TLV 0x01 is a u32 mask naming the
-    /// counters wanted; the reply carries one TLV per counter. The raw reply
-    /// is logged so the fields can be read off later — the mask 0xff asks
-    /// for the basic TX/RX packet and byte counts.
+    /// WDS GetPacketStatistics (0x0025): TLV 0x01 is a u32 **mask** naming the
+    /// counters wanted, not the call handle — sending the handle (a value with
+    /// bits no mask defines) is what the modem answers with `MALFORMED_MSG`
+    /// (`result=1 error=1`, the `01000100` this used to log). The reply carries
+    /// one TLV per counter; the raw reply is logged so the fields can be read
+    /// off later. A second shape with no TLV at all is tried if the masked one
+    /// is refused, so one run settles which the modem accepts.
     pub fn wds_stats(&self) {
-        let handle = self.call_handle.load(std::sync::atomic::Ordering::Relaxed);
         let mut c = Client::new(&self.sock);
-        let mut content = Vec::new();
-        tlv(&mut content, 0x01, &handle.to_le_bytes()); // call handle
-        match c.request(self.wds, 0x0025, &content, REPLY) {
-            Ok(body) => {
-                eprintln!("cellular: WDS 0x25 stats reply body={}", hex::encode(&body));
-                let _ = skyward_sys::kmsg(&format!(
-                    "cellular: WDS 0x25 stats body={}",
-                    hex::encode(&body)
-                ));
-                for (t, v) in qmi::tlvs(&body) {
-                    eprintln!("cellular: WDS 0x25 TLV 0x{t:02x} len={} value={}", v.len(), hex::encode(&v));
+        let mut masked = Vec::new();
+        tlv(&mut masked, 0x01, &0x0000_00ffu32.to_le_bytes());
+        let mut attempt = |label: &str, payload: &[u8]| -> Option<Vec<u8>> {
+            match c.request(self.wds, 0x0025, payload, REPLY) {
+                Ok(body) => {
+                    if qmi::result_ok(&body) {
+                        eprintln!("cellular: WDS 0x25 {label} ok body={}", hex::encode(&body));
+                        let _ = skyward_sys::kmsg(&format!(
+                            "cellular: WDS 0x25 {label} ok body={}",
+                            hex::encode(&body)
+                        ));
+                        for (t, v) in qmi::tlvs(&body) {
+                            eprintln!("cellular: WDS 0x25 TLV 0x{t:02x} len={} value={}", v.len(), hex::encode(&v));
+                        }
+                        return Some(body);
+                    }
+                    let code = qmi::error_code(&body);
+                    eprintln!("cellular: WDS 0x25 {label} refused QMI_ERR_{code} body={}", hex::encode(&body));
                     let _ = skyward_sys::kmsg(&format!(
-                        "cellular: WDS 0x25 TLV 0x{t:02x} len={} value={}",
-                        v.len(),
-                        hex::encode(&v)
+                        "cellular: WDS 0x25 {label} refused QMI_ERR_{code}"
                     ));
+                    None
+                }
+                Err(e) => {
+                    eprintln!("cellular: WDS 0x25 {label}: {e}");
+                    let _ = skyward_sys::kmsg(&format!("cellular: WDS 0x25 {label}: {e}"));
+                    None
                 }
             }
-            Err(e) => {
-                eprintln!("cellular: WDS 0x25 stats: {e}");
-                let _ = skyward_sys::kmsg(&format!("cellular: WDS 0x25 stats: {e}"));
-            }
+        };
+        if attempt("masked", &masked).is_none() {
+            attempt("bare", &[]);
         }
     }
 
@@ -1143,6 +1180,20 @@ impl Modem {
         let parent = ipa_link()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no rmnet_ipa link to carry the data"))?;
         iface::set_up(parent, true).map_err(any)?;
+        // GRO_HW: kept behind SKYWARD_GRO=1 for experiments. AERA never
+        // touches netdev features, and the dial that drops NAS registration
+        // two seconds after StartNetwork was made with this enabled — it is
+        // not on the AERA path, so it is off by default until proven needed.
+        if std::env::var("SKYWARD_GRO").is_ok() {
+            for link in [ifname.as_str(), parent] {
+                let outcome = match iface::enable_gro_hw(link) {
+                    Ok(()) => format!("{link} GRO_HW turned on"),
+                    Err(e) => format!("{link} GRO_HW: {e}"),
+                };
+                eprintln!("cellular: {outcome}");
+                let _ = skyward_sys::kmsg(&format!("cellular: {outcome}"));
+            }
+        }
         // The child carries the modem's own frame size, the way AERA sets it
         // ("link set <if> mtu <mtu> up" at session.cpp:1116): a child left at
         // the kernel's default MTU is not what the call reports.
@@ -1161,6 +1212,21 @@ impl Modem {
         // before the session connects, the ingress (downlink) side ends up
         // with no pipe to deliver to and the call never carries a packet back.
         ipa_channel(&ifname)?;
+        // WDS 0x25 GetPacketStatistics is off the AERA path (it never sends
+        // it), the masked form is refused QMI_ERR_1 on this modem, and the
+        // dial that lost NAS registration two seconds after StartNetwork
+        // included it — diagnostics only, so it stays behind an env flag.
+        if std::env::var("SKYWARD_STATS").is_ok() {
+            self.wds_stats();
+            match iface::gro_hw_active(&ifname) {
+                Ok(active) => {
+                    let _ = skyward_sys::kmsg(&format!("cellular: {ifname} GRO_HW active={active}"));
+                }
+                Err(e) => {
+                    let _ = skyward_sys::kmsg(&format!("cellular: {ifname} GRO_HW readback: {e}"));
+                }
+            }
+        }
         // The route comes after the IPA programming, the way AERA adds it
         // (session.cpp:1127). The metric is AERA's own 30000, which loses to
         // the WiFi link's default route the same way 601 does: dialing does
@@ -1168,20 +1234,13 @@ impl Modem {
         if let Some(router) = s.route4 {
             iface::add_default_route(&ifname, router, 30000).map_err(any)?;
         }
-        // IPv6 lives in rtnetlink, which the ioctl above does not speak.
-        if let (Some(addr), Some(router)) = (s.addr6, s.route6) {
-            iface::add_ipv6(&ifname, addr, s.prefix6).map_err(any)?;
-            iface::add_ipv6_route(&ifname, router, 600).map_err(any)?;
-        }
+        // IPv6 is left alone: AERA's working dial configures IPv4 only
+        // (session.cpp:1115-1130), and this path is being brought to its
+        // exact parity — an extra address family on the link is one more
+        // thing that differs from the sequence known to hold registration.
         if s.addr4.is_none() && s.addr6.is_none() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "the modem named no address"));
         }
-
-        // Read the modem's own packet counters now that the data path is
-        // programmed: the evidence of whether the uplink the AP is about to
-        // send will reach the modem, and whether the modem has anything to
-        // send back. Logged to kmsg so the dmesg carries it.
-        self.wds_stats();
 
         // AERA's Dns() (session.cpp:203-211) deletes any residual default
         // route through a carrier-down wlan0: its metric beats the cellular
@@ -1658,35 +1717,76 @@ pub fn connect(apn: &str, pin: Option<&str>) -> io::Result<String> {
         sim
     };
 
+    // The subscription bind names the PLMN and the IMSI NAS registers with.
+    // AERA binds before it waits for registration (session.cpp:785); without
+    // that bind NAS has no subscription to select a network for, so the modem
+    // searches forever — `SEARCHING` with `radio=NONE` no matter how long the
+    // wait, and the call that follows carries no bearer. The dial binds again
+    // for the data path itself; this one is for the network.
+    match modem.bind_subscription(1) {
+        Ok(()) => {
+            let _ = skyward_sys::kmsg("cellular: subscription bound; waiting for the network");
+        }
+        Err(e) => {
+            let _ = skyward_sys::kmsg(&format!("cellular: subscription bind before registration: {e}"));
+        }
+    }
+
     // Wait for REGISTERED before dialing — WDS returns QMI_ERR_70 while the
     // serving system is still SEARCHING or NOT_REGISTERED. The CS state is
     // only the reference; the dial needs the packet data domain, which is a
     // separate field of the modem's system info.
     let _ = modem.registration(); // best-effort warm-up
-    match modem.wait_registered(Duration::from_secs(25)) {
-        Ok(s) => {
-            let _ = skyward_sys::kmsg(&format!("cellular: {s}"));
-        }
-        Err(e) => {
-            // The modem does not re-register after a teardown; leaving ONLINE
-            // and coming back restarts the network selection. Poll one more
-            // budget, then dial anyway — a refusal names its own reason.
-            let _ = skyward_sys::kmsg(&format!("cellular: {e}; cycling the modem's operating mode"));
-            match modem.cycle_operating_mode() {
-                Ok(()) => match modem.wait_registered(Duration::from_secs(15)) {
-                    Ok(s) => {
-                        let _ = skyward_sys::kmsg(&format!("cellular: {s} after the mode cycle"));
-                    }
-                    Err(e) => {
-                        let _ = skyward_sys::kmsg(&format!("cellular: {e}; attempting dial anyway"));
-                    }
-                },
+    // Two budgets with a re-bind between them, the cadence AERA uses
+    // (session.cpp:793-836): re-naming the subscription is the only step that
+    // restarts network selection without tearing the modem down.
+    let mut registered = false;
+    for round in 0..2 {
+        if round > 0 {
+            match modem.bind_subscription(1) {
+                Ok(()) => {
+                    let _ = skyward_sys::kmsg("cellular: re-binding the subscription");
+                }
                 Err(e) => {
-                    let _ = skyward_sys::kmsg(&format!("cellular: {e}; attempting dial anyway"));
+                    let _ = skyward_sys::kmsg(&format!("cellular: subscription re-bind: {e}"));
                 }
             }
         }
+        match modem.wait_registered(Duration::from_secs(15)) {
+            Ok(s) => {
+                let _ = skyward_sys::kmsg(&format!("cellular: {s}"));
+                registered = true;
+                break;
+            }
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!("cellular: {e} (round {}/2)", round + 1));
+            }
+        }
     }
+    if !registered {
+        // The modem does not re-register after a teardown; leaving ONLINE
+        // and coming back restarts the network selection. Poll one more
+        // budget, then dial anyway — a refusal names its own reason.
+        let _ = skyward_sys::kmsg("cellular: cycling the modem's operating mode");
+        match modem.cycle_operating_mode() {
+            Ok(()) => match modem.wait_registered(Duration::from_secs(15)) {
+                Ok(s) => {
+                    let _ = skyward_sys::kmsg(&format!("cellular: {s} after the mode cycle"));
+                    registered = true;
+                }
+                Err(e) => {
+                    let _ = skyward_sys::kmsg(&format!("cellular: {e}; attempting dial anyway"));
+                }
+            },
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!("cellular: {e}; attempting dial anyway"));
+            }
+        }
+    }
+    let _ = skyward_sys::kmsg(&format!(
+        "cellular: network {}",
+        if registered { "registered" } else { "still searching" }
+    ));
     match modem.wait_attached(Duration::from_secs(15)) {
         Ok(a) => {
             let _ = skyward_sys::kmsg(&format!("cellular: PS attached ({})", a.detail));
@@ -1701,5 +1801,40 @@ pub fn connect(apn: &str, pin: Option<&str>) -> io::Result<String> {
     let _ = modem.dial(&apn, sim)?;
     let ifname = modem.address()?;
     let _ = skyward_sys::kmsg(&format!("cellular: dialed, interface {ifname}"));
+    // AERA's daemon holds its NAS/WDS clients for the whole life of the
+    // process — its own comment: the NAS client's binding is what keeps the
+    // modem registered (session.cpp:605-608). This CLI is one-shot: every
+    // QMI socket closes the moment connect returns, and with them whatever
+    // the modem kept for those clients. SKYWARD_CELLULAR_HOLD=<secs> keeps
+    // this dial's modem alive and logs registration + packet-service state
+    // each two seconds, so a shell can ping while the call is still held.
+    if let Ok(text) = std::env::var("SKYWARD_CELLULAR_HOLD")
+        && let Ok(secs) = text.parse::<u64>()
+        && secs > 0
+    {
+        let until = Instant::now() + Duration::from_secs(secs);
+        let mut polls = 0u32;
+        while Instant::now() < until {
+            polls += 1;
+            let reg = modem.registration().unwrap_or_else(|e| format!("refused: {e}"));
+            let packet = {
+                let mut c = Client::new(&modem.sock);
+                match c.request(modem.wds, 0x0022, &[], REPLY) {
+                    Ok(body) if qmi::result_ok(&body) => {
+                        let state = qmi::tlvs(&body)
+                            .into_iter()
+                            .find(|(t, _)| *t == 0x01)
+                            .and_then(|(_, v)| v.first().copied());
+                        format!("{state:?}")
+                    }
+                    Ok(body) => format!("0x22 refused {}", hex::encode(&body)),
+                    Err(e) => format!("0x22 {e}"),
+                }
+            };
+            let _ = skyward_sys::kmsg(&format!("cellular: HOLD poll {polls}: {reg} | packet={packet}"));
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        let _ = skyward_sys::kmsg(&format!("cellular: HOLD ended after {secs}s ({polls} polls)"));
+    }
     Ok(ifname)
 }
