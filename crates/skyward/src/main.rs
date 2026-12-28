@@ -1091,7 +1091,7 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
                         // The second argument is module parameters; AERA
                         // passes "" (not NULL — that is EFAULT on this kernel).
                         let r = unsafe {
-                            libc::syscall(libc::SYS_finit_module, f.as_raw_fd(), b"\0".as_ptr().cast::<libc::c_char>(), 0i32)
+                            libc::syscall(libc::SYS_finit_module, f.as_raw_fd(), c"".as_ptr(), 0i32)
                         };
                         if r == 0 {
                             skyward_sys::kmsg("modem_loader: init_module called subsystem_get_with_fwname")?;

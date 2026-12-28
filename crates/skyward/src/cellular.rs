@@ -191,8 +191,8 @@ fn ipa_channel(ifname: &str) -> io::Result<()> {
     for (i, b) in ifname.bytes().chain(std::iter::once(0)).take(16).enumerate() {
         bytes[i] = b;
     }
-    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
-        mux[2 + i] = u32::from_le_bytes(chunk.try_into().expect("4 bytes"));
+    for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        mux[2 + i] = u32::from_le_bytes(*chunk);
     }
     match ipa_program(mux) {
         Ok(_) => {
