@@ -1,4 +1,5 @@
 use crate::backup;
+use crate::cellular;
 use crate::decrypt::{self, Decryptor};
 use crate::filework;
 use crate::haptics::Haptics;
@@ -700,6 +701,39 @@ fn asked_time(dns: &[std::net::Ipv4Addr]) -> Result<String> {
 /// request down as one it is already serving, so the wait ends there with the
 /// page saying why rather than with a second try at a call it cannot take.
 fn set_apn(up: bool, apn: &str, subscription: u8, l: Lang) -> Result<()> {
+    // Where no provider holds the modem the recovery dials for itself: its
+    // own call ends with its link down, the hold that carries the old call
+    // lets its modem go, and the new one is dialled straight after, held for
+    // the life of the recovery the way the pages' own dial holds it. This
+    // runs on the APN thread already, so the wait is free.
+    if !cellular::daemon_present() {
+        cellular::clear_cancel();
+        if up {
+            let _ = mobile::disconnect_own();
+        }
+        if cellular::holding() {
+            cellular::release_hold();
+            std::thread::sleep(Duration::from_millis(2500));
+        }
+        if cellular::take_cancel() {
+            return Err(anyhow!("the call was ended as the APN was changed"));
+        }
+        mobile::mark_dialling();
+        let placed = cellular::place_call(apn, None);
+        if cellular::take_cancel() {
+            mobile::clear_dialling();
+            if let Ok((modem, _)) = placed {
+                let _ = mobile::disconnect_own();
+                drop(modem);
+            }
+            return Err(anyhow!("the call was ended as the APN was changed"));
+        }
+        let (modem, ifname) = placed?;
+        mobile::clear_dialling();
+        let _ = skyward_sys::kmsg(&format!("mobile data: the APN change stands on {ifname}"));
+        std::thread::spawn(move || cellular::hold(modem, u64::MAX));
+        return Ok(());
+    }
     if up {
         mobile::disconnect_async()?;
         let began = Instant::now();
@@ -1677,6 +1711,11 @@ struct Pages<'a> {
     /// say the call is down, then asking it for one on the new APN. That wait
     /// is a thread of its own, whose end is polled from the tick.
     apn_ask: Option<mpsc::Receiver<Result<()>>>,
+    /// Dialling the recovery's own data call, where no provider holds the
+    /// modem: the dial takes as long as the network takes to register, so it
+    /// runs on a thread of its own and what it says is taken in by the tick,
+    /// the way changing the APN is.
+    cellular_ask: Option<mpsc::Receiver<Result<()>>>,
     /// A start where mobile data's switch was left on, waiting for the
     /// provider to be there to be asked, and when that wait began. The
     /// provider comes up in its own time and writes its status only once it
@@ -1971,6 +2010,7 @@ impl<'a> Pages<'a> {
             clock_sought: Sought::default(),
             clock_ask: None,
             apn_ask: None,
+            cellular_ask: None,
             cellular_resume: None,
             reopened_at: None,
             data_mounted: false,
@@ -2124,12 +2164,14 @@ impl<'a> Pages<'a> {
         self.scanned_at = Instant::now();
         self.app.state.update_server = cfg.update.is_some();
         self.drive_at = Instant::now();
-        // Mobile data's switch was left on, but the provider that holds the
-        // modem is a program of its own that comes up in its own time, and the
-        // status file it writes is the only sign it is there to be asked: the
-        // ask is left to the tick rather than made here, where it would be made
-        // into whatever has not started yet.
-        if self.app.state.cellular_on && !self.fastboot && !self.request.work.lasts() {
+        // Mobile data's switch was left on. Where the provider holds the
+        // modem the ask waits for its status file, which is the only sign it
+        // is there; where the recovery dials for itself nothing has to come
+        // up first, so the ask need not wait on the system's own work either.
+        if self.app.state.cellular_on
+            && !self.fastboot
+            && (!self.request.work.lasts() || !cellular::daemon_present())
+        {
             self.resume_cellular_later()?;
         }
         Ok(())
@@ -2204,6 +2246,7 @@ impl<'a> Pages<'a> {
         self.wlan_told(now)?;
         self.clock_told()?;
         self.apn_told()?;
+        self.cellular_dialled()?;
         self.keep_settings(now)?;
         self.updates_told(now)?;
         self.skyward_told(now)?;
@@ -3324,6 +3367,38 @@ impl Pages<'_> {
         Ok(())
     }
 
+    /// What the recovery's own dial said: the page shows its own words where
+    /// it would not bring the call up, and the status is read again so that
+    /// the switch and the connection follow the call the thread just made.
+    fn cellular_dialled(&mut self) -> Result<()> {
+        let Some(ask) = &self.cellular_ask else { return Ok(()) };
+        let said = match ask.try_recv() {
+            Ok(said) => said,
+            Err(mpsc::TryRecvError::Empty) => return Ok(()),
+            Err(mpsc::TryRecvError::Disconnected) => Err(anyhow!("the dialling thread ended without saying")),
+        };
+        self.cellular_ask = None;
+        match &said {
+            Ok(()) => skyward_sys::kmsg("the recovery dialled its own data call")?,
+            Err(e) => skyward_sys::kmsg(&format!("the recovery's own dial did not come up: {e:#}"))?,
+        }
+        // The provider retries a call it was asked for by itself; a dial of
+        // the recovery's own that failed is asked for again the same way,
+        // while the switch is still on. A SIM waiting for its PIN is not
+        // retried past: the page shows why, and the PIN is the user's to
+        // give — a loop that redialled into the same wall would only bury it.
+        if let Err(e) = &said
+            && self.app.state.cellular_on
+            && self.cellular_resume.is_none()
+            && !e.to_string().contains("PIN")
+        {
+            self.resume_cellular_later()?;
+        }
+        self.app.cellular_told(said.map_err(|e| format!("{e:#}")));
+        self.app.set_cellular(mobile::status());
+        Ok(())
+    }
+
     /// What the terminal's shell wrote, and its end.
     fn shell_told(&mut self) -> Result<()> {
         let Some(sh) = &mut self.shell else { return Ok(()) };
@@ -3468,7 +3543,7 @@ impl Pages<'_> {
             if began.elapsed() >= CELLULAR_READY {
                 self.cellular_resume = None;
                 skyward_sys::kmsg(&format!(
-                    "mobile data stays off: the provider wrote no status within {} seconds of the pages coming up",
+                    "mobile data stays off: no status this build trusts within {} seconds of the pages coming up",
                     CELLULAR_READY.as_secs()
                 ))?;
             }
@@ -3476,14 +3551,14 @@ impl Pages<'_> {
         };
         self.cellular_resume = None;
         if status.enabled || status.connected {
-            skyward_sys::kmsg("mobile data: the provider already holds the call its switch was left on for")?;
+            skyward_sys::kmsg("mobile data: the call its switch was left on for is already up")?;
             return Ok(());
         }
         if matches!(status.state.as_str(), "pin_required" | "puk_required" | "absent" | "blocked") {
-            skyward_sys::kmsg(&format!("mobile data stays off: the provider is {}, which no call is asked past", status.state))?;
+            skyward_sys::kmsg(&format!("mobile data stays off: the modem is {}, which no call is asked past", status.state))?;
             return Ok(());
         }
-        skyward_sys::kmsg("mobile data: its switch was left on, so the provider is asked for a call")?;
+        skyward_sys::kmsg("mobile data: its switch was left on, so a call is asked for")?;
         self.carry_out(vec![Effect::Cellular(true)], now)
     }
 
@@ -3813,18 +3888,109 @@ impl Pages<'_> {
             // file is small, and a page that opens on what stands now beats
             // one that opens on what stood a second ago.
             Effect::ReadCellular => self.app.set_cellular(mobile::status()),
-            // The provider holds the modem, so what it answers is what the
-            // page shows: nothing where it did as it was asked, and its own
-            // words where it would not.
+            // The provider holds the modem where one runs, so what it answers
+            // is what the page shows: nothing where it did as it was asked,
+            // and its own words where it would not. Where no provider holds
+            // the modem the recovery dials for itself, on a thread of its own
+            // since the network takes as long as it takes, and ending that
+            // call takes its link down.
             Effect::Cellular(on) => {
-                let asked = match on {
-                    true => {
+                if cellular::daemon_present() {
+                    let asked = match on {
+                        true => {
+                            let apn = self.dialled_apn();
+                            mobile::connect(&apn, SUBSCRIPTION)
+                        }
+                        false => mobile::disconnect_async(),
+                    };
+                    self.app.cellular_told(asked.map_err(|e| format!("{e:#}")));
+                } else if on {
+                    // A link the recovery's own dial left comes back only
+                    // where the call under it still carries traffic — one
+                    // real ping decides — and a dead one is torn down and
+                    // dialled anew, the way the provider dials every time it
+                    // is asked. Everything waits on a thread: the ping and
+                    // the dial both take as long as they take.
+                    if self.cellular_ask.is_some() {
+                        skyward_sys::kmsg("the recovery is dialling its own call already")?;
+                    } else {
                         let apn = self.dialled_apn();
-                        mobile::connect(&apn, SUBSCRIPTION)
+                        skyward_sys::kmsg(&format!("mobile data: the recovery dials its own call on {apn}"))?;
+                        let (tell, said) = mpsc::channel();
+                        self.cellular_ask = Some(said);
+                        std::thread::spawn(move || {
+                            cellular::clear_cancel();
+                            if mobile::link_exists() {
+                                match mobile::resume_own() {
+                                    Ok(()) => {
+                                        if cellular::take_cancel() {
+                                            let _ = mobile::disconnect_own();
+                                            let _ = tell.send(Err(anyhow!("the call was ended as it was asked for")));
+                                            return;
+                                        }
+                                        if mobile::link_alive() {
+                                            let _ = skyward_sys::kmsg("mobile data: the recovery's own link still carries traffic");
+                                            let _ = tell.send(Ok(()));
+                                            return;
+                                        }
+                                        let _ = skyward_sys::kmsg("mobile data: the recovery's own link carries nothing; dialling anew");
+                                    }
+                                    Err(e) => {
+                                        let _ = skyward_sys::kmsg(&format!("mobile data: the recovery's own link would not come up: {e:#}"));
+                                    }
+                                }
+                                let _ = mobile::disconnect_own();
+                            }
+                            if cellular::holding() {
+                                cellular::release_hold();
+                                // The hold notices within one of its two-second
+                                // polls; the modem is let go before it is taken.
+                                std::thread::sleep(Duration::from_millis(2500));
+                            }
+                            if cellular::take_cancel() {
+                                let _ = tell.send(Err(anyhow!("the call was ended as it was asked for")));
+                                return;
+                            }
+                            mobile::mark_dialling();
+                            match cellular::place_call(&apn, None) {
+                                Ok((modem, ifname)) => {
+                                    if cellular::take_cancel() {
+                                        mobile::clear_dialling();
+                                        let _ = mobile::disconnect_own();
+                                        drop(modem);
+                                        let _ = tell.send(Err(anyhow!("the call was ended as it was dialled")));
+                                        return;
+                                    }
+                                    mobile::clear_dialling();
+                                    let _ = skyward_sys::kmsg(&format!("mobile data: its own call stands on {ifname}"));
+                                    // Said before the hold: the call is up the
+                                    // moment the link file is written, and the
+                                    // hold runs for the life of the recovery so
+                                    // the QMI clients the call rides on stay open.
+                                    let _ = tell.send(Ok(()));
+                                    cellular::hold(modem, u64::MAX);
+                                }
+                                Err(e) => {
+                                    mobile::clear_dialling();
+                                    let _ = tell.send(Err(anyhow!("{e:#}")));
+                                }
+                            }
+                        });
                     }
-                    false => mobile::disconnect_async(),
-                };
-                self.app.cellular_told(asked.map_err(|e| format!("{e:#}")));
+                } else {
+                    // Off asks any dial under way to let its call go, takes
+                    // the link down where one stands, and takes the starting
+                    // sign away: the pages show the call off either way.
+                    cellular::cancel_dial();
+                    let asked = if mobile::link_exists() {
+                        mobile::disconnect_own()
+                    } else {
+                        Ok(())
+                    };
+                    mobile::clear_dialling();
+                    self.app.cellular_told(asked.map_err(|e| format!("{e:#}")));
+                    self.app.set_cellular(mobile::status());
+                }
             }
             // A PIN goes to the provider once and is written nowhere: the
             // field the pages hold was emptied as it was sent, and neither it

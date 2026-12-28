@@ -598,6 +598,14 @@ def main():
         rd.add(PROVIDER_LAUNCH, 0o755,
                b"#!/system/bin/sh\nsetprop ro.aera.boot 1\n"
                b"exec /system/bin/aera-cellular-provider\n")
+    else:
+        # The service definition is in the device configuration either way,
+        # and a launcher that is not there makes the phone's device bring-up
+        # report it as failed at every start. Without a provider there is
+        # nothing to launch: a script that exits at once keeps the service
+        # honest and the log quiet, and the recovery's own dial — which needs
+        # no launcher — is what carries the call.
+        rd.add(PROVIDER_LAUNCH, 0o755, b"#!/system/bin/sh\nexit 0\n")
     # Loaded by the provider (not executed), so it needs no execute bit.
     if a.modem_loader:
         rd.add(MODEM_LOADER, 0o644, read(a.modem_loader))
