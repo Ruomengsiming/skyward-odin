@@ -30,7 +30,7 @@
 | 2 | **IPA 固件** | 把 7 个文件 `ipa_fws.{mdt,elf,b00..b04}` 从 `/vendor/firmware` 拷到 `/etc/firmware`。**必须在 `mount_system_slotselect()` 之后**——init 把 modem 分区 bind 到 `/vendor/firmware`，遮住 vendor erofs 副本，早拷会 `ENOENT`。 |
 | 3 | **IPA 上电（只写一次）** | `write("/dev/ipa","1")` → 驱动 `subsystem_get("ipa_fws")` → PIL boot。成功标志：`subsys0/state=ONLINE`、出现 `rmnet_ipa0`、dmesg `IPA FW loaded successfully` / `IPA driver is now in ready state`。**IPA 必须先于 modem 上电**，否则 modem ONLINE 后约 7s `enl2_dl` 崩。 |
 | 4 | **helpers** | 起 `/vendor/bin/rmt_storage` + `/vendor/bin/tftp_server`（`LD_LIBRARY_PATH=/vendor/lib64:/system/lib64`，句柄 `mem::forget`）；挂 persist ext4 → `MS_BIND` 到 `/mnt/vendor/persist`。**没有这两个，modem 拿不到 EFS，QMI 服务永不注册**（实测 20s 无服务 vs 1.4s 全起）。 |
-| 5 | **modem 启动** | 纯用户态 `open("/dev/subsys_modem", O_RDWR)` 并**持住 fd**（`mem::forget`）→ refcnt>0 → `subsys8` ONLINE。内核 fops 只有 `.open/.release`，**没有** ioctl/write/read；写任何值都 `EINVAL`。等价于 `modem_loader.ko`，但无需自研模块。 |
+| 5 | **modem 启动** | 纯用户态 `open("/dev/subsys_modem", O_RDWR)` 并**持住 fd**（`mem::forget`）→ refcnt>0 → `subsys8` ONLINE。内核 fops 只有 `.open/.release`，**没有** ioctl/write/read；写任何值都 `EINVAL`。等价于 `modem_loader.ko`，但无需自研模块——**2026-12-29 已端到端验证（A5 5/5×2，见 §2.5）**。 |
 | 6 | **rmnet 模块** | `rmnet_ctl`/`rmnet_core`/`rmnet_offload`/`rmnet_shs`（odin **没有 ipanetm**），须在 IPA 重探测前加载。 |
 | 7 | **QMI/QRTR 发现** | `AF_QIPCRTR`（Android bionic = **42**）socket。先 NAS(3)，再同 node 的 WDS(1)/DMS(2)/UIM(11)/WDA(26)/DPM(47)。**端口每靴漂移，必须运行时查**：向 node0/port `0xfffffffe` 发 20 字节 `type=10 NEW_LOOKUP`，收 `type ∈ {3,4}` 的 SERVER 广播。 |
 | 8 | **SIM/UIM** | `UIM 0x2f` 状态、`0x47` 身份、**至多一次** `0x38` 激活 USIM、PIN 用 `0x26`（不重发）。 |
@@ -152,10 +152,18 @@ IPA 自动上电、provider 自动启动、空 APN 解析为 `ctnet`、`rmnet_ae
 
 **Git 分支**：`main` = `fork/main`（纯 Rust 拨号 + provider 源码同仓；`cellular/rust-dial` 已并入）。
 
+**已验证（2026-12-29）**：`/dev/subsys_modem` 持 fd 回退路径**端到端全链路通过**——
+打包时以 `SKYWARD_ODIN_MODEM_LOADER=/nonexistent` 去掉 `modem_loader.ko`（镜像
+`skyward-odin-rust-noloader.img`，sha `C00BAF44…`）：kmsg 只有
+`holding the modem subsystem open`（无任何 modem_loader 行），QMI 四服务 0.7s 注册，
+subsys8 持续 ONLINE 200s+ 不掉，自动拨号 14.4s 发起、132.5s 拨通，
+`net_verify` 两次 **5/5**。`.ko` 与持 fd 两条路径现在都实测可用；
+`.ko` 仍作首选（与 AERA 同入口、v1.1 带 workqueue），回退不再存疑。
+打包脚本 `out/pack-rust-noloader.sh` 可复现该镜像。
+
 **待办**：
-1. `/dev/subsys_modem` 回退路径是否也能通（移走 modem_loader.ko 测试）
-2. T15.3-15.7 交付链
-3. 注册窗口 2s 死亡的根因（拨号后 NAS 跌 SEARCHING 不自恢复）——不影响 A5，但影响无人值守稳定性
+1. T15.3-15.7 交付链
+2. 注册窗口 2s 死亡的根因（拨号后 NAS 跌 SEARCHING 不自恢复）——不影响 A5，但影响无人值守稳定性
 
 ---
 
