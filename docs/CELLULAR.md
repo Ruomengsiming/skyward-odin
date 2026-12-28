@@ -15,6 +15,30 @@
 > **时间基线**：源码树 `skyward-odin`（HEAD `ea40062` + 工作区改动）、provider 源码
 > `mobile_data_odin/`（生产二进制 `aera-cellular-provider.apn7`）、验收基线 2026-12-19。
 
+> **订正（2026-12-28 核对，源码 `53881ed`）**：本文多处（§3 对象表、S6、§1.4 第 7 条、§9 D1）
+> 描述 modem 的拉起方式。**以当前仓库代码为准**：
+>
+> - provider 在 `providers/aera/session.cpp:531` 调 `Module("modem_loader")`，落到
+>   `runtime.cpp:291-298` 的 `finit_module`，这是**主路径**；模块加载失败才回退到
+>   `session.cpp:534` 写 `/sys/kernel/boot_adsp/boot`。
+> - 该处注释（`session.cpp:525-528`）写明：odin 的 boot trigger 节点**只拉 ADSP**（它本来
+>   就在 ONLINE），MSS 的 PIL 启动必须由 `modem_loader.ko` 完成——它在 workqueue 上调
+>   `subsystem_get_with_fwname("modem","modem")`。
+> - 仓库里有**两个** `.ko`：`devices/odin/modem_loader.ko`（**7,592 B，v1.1**，NDK clang +
+>   kheaders 编译，带 `__cfi_check` stub、workqueue 调用、vermagic 精确匹配
+>   `5.4.259-qgki-…`，**打包默认用的就是它**）与 `providers/modem_loader/modem_loader.simple.ko`
+>   （5,000 B，14 行源码 + `mkko.py` 产物，CRC `0x1E5B7AB7` 与内核不符、无 CFI stub）。
+>   源码见 `providers/modem_loader/{modem_loader.c,mkko.py,README.md}`；**v1.1 的源码已丢失**，
+>   逻辑由 strings 逆推（README 有记录）。AERA provider 源码已 vendor 进 `providers/aera/`。
+> - 12-21 打包的 `skyward-odin-aera-5ac95c0.img` 装的是 5,000 B 那份（当时
+>   `devices/odin/modem_loader.ko` 还不存在，由 `SKYWARD_ODIN_MODEM_LOADER` 外指）；按当前
+>   仓库默认打包会装 7,592 B 的 v1.1。
+>
+> **仍然未验证**：12-19/12-20 的 A1–A8 验收跑的是当时的 `aera-cellular-provider.apn7`，而本
+> 工作区 12-18 那个二进制里 `modem_loader` 字符串为 0 次、只有 `boot_adsp/boot`——两者不是
+> 同一份产物，当时靠什么把 modem 拉到 ONLINE 离线无法定论。定论需真机取
+> `dmesg | grep -i pil`、`subsys8/state`、`lsmod | grep modem_loader`。
+
 ---
 
 ## 0. 阅读约定
@@ -101,7 +125,7 @@
 | 4 | §6.35/§6.36：0x00a2 必须用 `ds=4`、拨号必须用"无 APN 的 Dial B" | provider 用 TLV 0x11 = **mux 1**（`session.cpp:896-904`），拨号**带**解析出的 APN（TLV 0x14，`session.cpp:1059`）。§6.36 已自证 ds=4/Dial B "no difference" | **代码** |
 | 5 | §6.20b/§6.52：`true_service` 是 PS 附着字段；byte1=2 读作"CS 注册在 CDMA_1X_EVDO" | `NAS 0x24` TLV 0x01 = `[注册态][CS Attach][PS Attach][Selected Network][radio 数][radio…]`；byte1=2 是 **CS=DETACHED**（§6.60 已撤回旧说法，`cellular.rs:391-393`、`863-871`） | **代码（与 §6.60 一致）** |
 | 6 | §6.53：QMI 回包每个 TLV 带 1 字节 inter-TLV pad | 解析为 `type(1)+len(2, LE)+value`，无 pad（`qmi.hpp:154-159`）。§6.60 已撤回 | **代码（与 §6.60 一致）** |
-| 7 | §6.28/§6.31：modem 要 `DTB qcom,boot-enabled` 才能保住引用 | 交付路径用 `modem_loader.ko`（`session.cpp:507-513`），DTB 未改。`main.rs:1047-1063` 的 `/dev/subsys_modem` fd-hold 仍在，但 `odin.toml:186-196` 的 `reprobe` 只列 `soc:qcom,ipa_fws`，该分支对本机**不生效**（休眠代码） | **配置 + 代码** |
+| 7 | §6.28/§6.31：modem 要 `DTB qcom,boot-enabled` 才能保住引用 | 交付路径用 provider `Module("modem_loader")` → `finit_module`（`session.cpp:531`），失败才回退写 `/sys/kernel/boot_adsp/boot`（`session.cpp:534`）；DTB 未改。`main.rs:1047-1063` 的 `/dev/subsys_modem` fd-hold 仍在，但 `odin.toml:186-196` 的 `reprobe` 只列 `soc:qcom,ipa_fws`，该分支对本机**不生效**（休眠代码） | **配置 + 代码** |
 | 8 | T52：`/etc/resolv.conf` 的"resolver 一半 PASS" | 该 PASS 只说明文件为空；真正的缺陷是**每次 WiFi 关联都被写一次**（T53 的 CONFLICT ③），已修：`Dns()` 以 `WifiCarrierUp()` 为门（`session.cpp:193-201`、`runtime.cpp:423`） | **代码（T58 之后）** |
 | 9 | `RULES_CATALOG` F11：生产写法应"仅 bit0"（deaggregation） | 代码默认 `IFLA_RMNET_FLAGS` = `0xbc000071/0xffffffff`（`runtime.hpp:142`），且本机内核头只定义 4 个位，该值在已定义位上等价于 bit0（`MEMORY.md:167`）。改为"仅 bit0"**未在本机验收** | **代码现状 + 标注未验证** |
 | 10 | §6.20g：IPA 必须先于 modem 上电，否则 modem 约 7 s 后 `enl2_dl` 崩溃 | 一致：`main.rs:977-1005` 先放 IPA 并写 `/dev/ipa`，modem 由 provider 在首次 connect 时才拉起（`odin.toml:180-185`） | 两者一致 |
@@ -145,7 +169,7 @@ WDS 0x2d 回包里的 IPv6 字段（0x25/0x26/0x27）在本机从未观测到地
 
 | 对象 | 唯一所有者 | 何时/如何取得 | 谁**不得**写 | 证据 |
 |---|---|---|---|---|
-| **modem（`subsys8` / MSS）** | `aera-cellular-provider`（首次 `connect` 时） | `Module("modem_loader")` → `finit_module /system/bin/modem_loader.ko`；失败则回退 `Write("/sys/kernel/boot_adsp/boot","1")`（`session.cpp:507-513`） | Skyward 本体：`odin.toml:186-196` 的 `reprobe` **只**列 `soc:qcom,ipa_fws`；`recovery cellular` 在 provider 在时拒绝拨号（`cellular.rs:1048-1060`） | `session.cpp:464-517`、`odin.toml:180-196` |
+| **modem（`subsys8` / MSS）** | `aera-cellular-provider`（首次 `connect` 时） | `Module("modem_loader")` → `finit_module`（`session.cpp:531`，主路径）；失败才回退 `Write("/sys/kernel/boot_adsp/boot","1")`（`session.cpp:534`），见文首订正 | Skyward 本体：`odin.toml:186-196` 的 `reprobe` **只**列 `soc:qcom,ipa_fws`；`recovery cellular` 在 provider 在时拒绝拨号（`cellular.rs:1048-1060`） | `session.cpp:464-517`、`odin.toml:180-196` |
 | modem 的**所有权记录** | provider | 成功上电后写 `/tmp/aera-cellular/modem-owner` = 本靴 `boot_id`（`runtime.cpp:119-124`） | 任何其他进程 | `runtime.cpp:114-125`；门禁见 §4 |
 | **IPA 固件（`ipa_fws` / subsys0）** | **Skyward 本体**，开机时 | 放 `/etc/firmware/ipa_fws.{mdt,elf,b00..b04}`，然后**单次**写 `/dev/ipa`（`main.rs:977-1005`） | provider、任何脚本 | `main.rs:963-1005`、`odin.toml:175-185` |
 | **QMI 规则（谁发 QMI）** | provider（其 `ModemContext` 的 dms/nas/uim/wds/wda/dpm 客户端**进程级**长存） | 首次 connect 建客户端，之后永不在拆除时释放（`session.cpp:576-589`、`runtime.hpp:108-128`） | Skyward 的 `cellular.rs`（在 provider 在时拒绝）；任何 adb 侧 `qmi_seq`/`qmi_replay` 试验工具 | `session.cpp:587-617`、`cellular.rs:1048-1060` |
@@ -174,7 +198,7 @@ provider 在**第一次 `connect`** 时完成。同一靴内第二次 `connect` 
 | S3 | Skyward | **单次**写 `/dev/ipa` |
 | S4 | Skyward | 起 `rmt_storage` + `tftp_server` + bind persist |
 | S5 | init → launcher | 启动 provider 守护进程 |
-| S6 | provider | modem PIL 上电（`modem_loader.ko`） |
+| S6 | provider | modem PIL 上电：`Module("modem_loader")` → `finit_module`（`session.cpp:531`，主路径），失败才回退写 `/sys/kernel/boot_adsp/boot`；见文首订正 |
 | S7 | provider | QMI 服务发现 |
 | S8 | provider | UIM / SIM（含 PIN） |
 | S9 | provider | WDS/NAS 订阅绑定 |
@@ -859,7 +883,7 @@ knob 可能停在覆盖值。此时 WiFi 首次上电有崩溃风险 → 现场�
 
 | # | 组件 | 是什么 | 为什么不可替代 | 换到别的手机什么会坏 | 参数化？ |
 |---|---|---|---|---|---|
-| D1 | `modem_loader.ko`（ramdisk `system/bin/`，由 provider `finit_module`） | 一个 CFI 合法的内核模块，在 workqueue 上调用 `subsystem_get_with_fwname("modem","modem")` | odin 的 DT 里 `qcom,mss@8a800000` **没有** `qcom,boot-enabled`；没有 `/sys/kernel/boot_modem`；`/sys/class/remoteproc/` 在 recovery 与系统里都**为空**；`/dev/subsys_modem` 写入全 `EINVAL`；`subsys8/state` 只读（§6.28、§6.30、§6.40）。所以"MSS PIL 启动"只能由内核模块发起 | 有 remoteproc 的机器（AERA 的 peridot/SM8550）用 `state=start` 即可，不需要本模块；有 `qcom,boot-enabled` 的 DT 会自行启动，也不需要在 recovery 里补 | **否**。模块名 `modem_loader` 与搜索目录写死在 `session.cpp:509` 与 `runtime.cpp:276-278` |
+| D1 | `modem_loader.ko`（ramdisk `system/bin/`，打包自 `devices/odin/modem_loader.ko`，**v1.1 / 7,592 B**） | 内核模块：在 workqueue 上调 `subsystem_get_with_fwname("modem","modem")`；v1.1 带 `__cfi_check` stub、vermagic 精确匹配 `5.4.259-qgki-…`，**源码已丢失**（strings 逆推）；由 provider `finit_module` 加载（`session.cpp:531`） | odin 的 DT 里 `qcom,mss@8a800000` **没有** `qcom,boot-enabled`；没有 `/sys/kernel/boot_modem`；`/sys/class/remoteproc/` 在 recovery 与系统里都**为空**；`/dev/subsys_modem` 写入全 `EINVAL`；`subsys8/state` 只读（§6.28、§6.30、§6.40）。所以"MSS PIL 启动"只能由内核模块发起 | 有 remoteproc 的机器（AERA 的 peridot/SM8550）用 `state=start` 即可，不需要本模块；有 `qcom,boot-enabled` 的 DT 会自行启动，也不需要在 recovery 里补 | **否**。模块名 `modem_loader` 与搜索目录写死在 `session.cpp:531` 与 `runtime.cpp:291-298` |
 | D2 | **单次** `write /dev/ipa "1"` | IPA 驱动写处理里的 `subsystem_get("ipa_fws")` | 平台 unbind/bind `soc:qcom,ipa_fws` **不会**请求固件（§6.24 实测）；adsp_loader 系列全部方向错误（§6.20c/d）；`/dev/ipa` 是唯一已验证的触发（厂商 `ipa_fws.rc` 也用它） | 任何 Qualcomm IPA 平台都是同一机制，但固件文件名与位置不同（peridot 用 `modemfirmware${slot}`） | 部分：触发点是常量，固件路径写死在 `main.rs:984-992` |
 | D3 | `/vendor/bin/rmt_storage` + `/vendor/bin/tftp_server` + persist bind | modem 的 EFS 代理与固件二次服务 | 没有它们，modem 上电但 **QMI 服务永不注册**（§6.33 对照 §6.34：加上后 1.4 s 注册）。AERA 自带 `aera-mobile-rmtfs`/`aera-mobile-tftp`，但 odin 没有其所需的 `rmtfs` UIO 设备，所以复用厂商二进制（§6.54 决策 2） | 别的机型要用它自己的 rmtfs/tftp（或 AERA 的版本） | 是（`[modem] helpers = true`），但两个程序路径写死在 `main.rs:1300-1301` |
 | D4 | `/vendor/firmware_mnt/image`（modem 固件目录） | modem 分区被 Skyward fstab 挂在这里，含 `modem.mdt` + `modem.b00..b28` | 固件必须**在 modem PIL 启动前**可读，而 init 一开始把 modem 分区 bind 在 `/vendor/firmware`，遮住了 vendor 的 IPA 固件目录——所以顺序是：先 `mount_system_slotselect()`，再放 IPA，再指向 modem 固件 | 别的机型分区名不同（peridot：`modemfirmware${slot}`） | 是（`runtime.hpp:65` 常量），但需重编 |
